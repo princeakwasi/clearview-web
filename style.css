@@ -1,0 +1,29 @@
+:root{color-scheme:light dark;--bg:#f4f7f6;--card:#fff;--ink:#111b21;--mute:#54656f;--go:#008f6f}
+@media(prefers-color-scheme:dark){:root{--bg:#0b141a;--card:#162229;--ink:#e9edef;--mute:#8fa0a9;--go:#00a884}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;font:16px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink);padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom)}
+main{max-width:480px;margin:auto;padding:20px 0}
+h1{margin:0}h1 span{color:var(--go)}.sub{color:var(--mute)}
+.pick,.primary,.act{display:block;width:100%;text-align:center;padding:14px;border-radius:12px;border:0;font:600 16px system-ui,sans-serif;cursor:pointer}
+.pick{background:var(--card);border:2px dashed var(--go)}.pick input{display:block;margin:8px auto 0;max-width:100%}
+.primary{background:var(--go);color:#fff}.primary:disabled{opacity:.5}
+#stage{margin:16px 0;text-align:center}#stage>*{max-width:100%;max-height:55vh;border-radius:12px}
+#photo-tools label{display:flex;gap:12px;align-items:center;margin:8px 0}#photo-tools input{flex:1}
+ul{list-style:none;padding:0}li{background:var(--card);border-radius:12px;padding:12px;margin:10px 0}
+.row{display:flex;gap:8px;margin-top:8px}.act{background:var(--bg);color:var(--ink);text-decoration:none}
+
+#options label,#video-tools label{display:flex;gap:12px;align-items:center;margin:8px 0}
+#options select,#options input,#video-tools select,#video-tools input{flex:1;min-width:0;font:inherit;padding:6px}
+#video-tools output{min-width:4ch;text-align:right}
+
+#frame-box{position:relative;margin:0 auto;touch-action:none}
+#frame-box>*{position:absolute;inset:0;width:100%;height:100%;max-height:none;margin:0;object-fit:contain;background:#000}
+#frame-box>.over{background:none;pointer-events:none}
+.stickers{display:flex;flex-wrap:wrap;gap:4px}
+.stickers button{font-size:1.5rem;background:none;border:0;padding:4px;width:auto}
+.hint{color:var(--mute);font-size:.85rem;margin:4px 0}
+#work input[type=checkbox]{flex:none;width:auto}
+#music-tools label{display:flex;gap:12px;align-items:center;margin:8px 0}
+
+summary { padding: 14px 0; cursor: pointer; font-weight: 600; }
+#original { margin-top: 8px; width: 100%; }

@@ -1,0 +1,382 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const MAX_W = 1080, MAX_H = 1920, CLIP = 60;   // CLIP: browser version only          // status frame and clip length (seconds)
+let file = null, bitmap = null, video = null, urls = [], busy = false, nativeVideo = null;
+let slides = null, stuck = [];          // slideshow photos; stickers as {e, x, y} with x, y from 0 to 1
+const native = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+const plugin = name => window.Capacitor.Plugins[name];
+const android = native && window.Capacitor.getPlatform() === 'android';
+
+const fit = (w, h, mw, mh) => { const s = Math.min(1, mw / w, mh / h); return [Math.round(w * s / 2) * 2, Math.round(h * s / 2) * 2]; };
+const say = t => { $('msg').textContent = t; };
+const canvasOf = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
+const url = blob => { const u = URL.createObjectURL(blob); urls.push(u); return u; };
+
+function reset() {
+  urls.forEach(URL.revokeObjectURL); urls = []; $('original').hidden = true; $('more').open = false;
+  $('out').textContent = ''; $('stage').textContent = ''; say(''); bitmap = video = nativeVideo = slides = null; stuck = []; $('music').value = ''; $('text').value = ''; $('music-tools').hidden = true;
+  $('video-tools').hidden = true; $('as-video').checked = false; $('from').max = $('to').max = $('from').value = $('to').value = 0;
+  $('from-at').textContent = '0s'; $('to-at').textContent = 'end';
+}
+
+$('file').addEventListener('change', async e => {
+  if (busy || !e.target.files[0]) return;
+  reset(); file = e.target.files[0]; $('work').hidden = false; $('make').disabled = true;
+  try {
+    if (file.type.startsWith('video/')) {
+      $('photo-tools').hidden = $('options').hidden = $('more').hidden = true;
+      video = Object.assign(document.createElement('video'), { controls: true, playsInline: true, preload: 'auto' });
+      video.src = url(file); base = null; $('stage').append(video);
+      await new Promise((ok, no) => { video.onloadedmetadata = ok; video.onerror = no; });
+    } else {
+      $('photo-tools').hidden = $('options').hidden = $('more').hidden = false;
+      bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      preview(); $('original').hidden = !android;
+    }
+    $('make').disabled = false;
+  } catch { say("This phone can't open that file. Try a JPG, PNG or MP4."); }
+});
+
+// Halve repeatedly before the last resize: one big jump loses fine detail.
+function scaled(src, w, h) {
+  let cur = src, cw = src.width, ch = src.height;
+  while (cw / 2 > w && ch / 2 > h) {
+    cw = Math.floor(cw / 2); ch = Math.floor(ch / 2);
+    const c = canvasOf(cw, ch); c.getContext('2d').drawImage(cur, 0, 0, cw, ch); cur = c;
+  }
+  const out = canvasOf(w, h), g = out.getContext('2d');
+  g.imageSmoothingQuality = 'high'; g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(cur, 0, 0, w, h);
+  return out;
+}
+
+function enhance(c, sharp, bright) {
+  const g = c.getContext('2d'), { width: w, height: h } = c;
+  const img = g.getImageData(0, 0, w, h), d = img.data, s = d.slice(), a = sharp / 100 * 0.6;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4, edge = x === 0 || y === 0 || x === w - 1 || y === h - 1;
+    for (let k = 0; k < 3; k++) {
+      let v = s[i + k];
+      if (!edge && a) v += a * (4 * v - s[i + k - 4] - s[i + k + 4] - s[i + k - w * 4] - s[i + k + w * 4]);
+      d[i + k] = v * bright;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  return c;
+}
+
+function vivid(c) {
+  const g = c.getContext('2d'), img = g.getImageData(0, 0, c.width, c.height), d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const grey = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    for (let k = 0; k < 3; k++) d[i + k] = (grey + (d[i + k] - grey) * 1.18 - 128) * 1.08 + 128;
+  }
+  g.putImageData(img, 0, 0);
+  return c;
+}
+
+// "fit" keeps the whole photo on a 9:16 black frame; "fill" crops it to 9:16.
+function framed(photo, frame) {
+  if (frame === 'original') return photo;
+  const c = canvasOf(MAX_W, MAX_H), g = c.getContext('2d');
+  const s = (frame === 'fill' ? Math.max : Math.min)(MAX_W / photo.width, MAX_H / photo.height);
+  g.fillStyle = '#000'; g.fillRect(0, 0, MAX_W, MAX_H); g.imageSmoothingQuality = 'high';
+  g.drawImage(photo, (MAX_W - photo.width * s) / 2, (MAX_H - photo.height * s) / 2, photo.width * s, photo.height * s);
+  return c;
+}
+
+// The words as a transparent picture, wrapped to the width of a status.
+function textImage() {
+  const words = $('text').value.trim();
+  if (!words) return null;
+  const size = 52, width = 660, font = `700 ${size}px system-ui, sans-serif`;
+  const probe = canvasOf(1, 1).getContext('2d'); probe.font = font;
+  const lines = [''];
+  for (const word of words.split(/\s+/)) {
+    const last = lines.length - 1, longer = lines[last] ? `${lines[last]} ${word}` : word;
+    if (lines[last] && probe.measureText(longer).width > width - 40) lines.push(word); else lines[last] = longer;
+  }
+  const w = Math.ceil(Math.min(width, Math.max(...lines.map(l => probe.measureText(l).width)) + 40));
+  const c = canvasOf(w, lines.length * size * 1.3 + 24), g = c.getContext('2d');
+  g.font = font; g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineJoin = 'round';
+  g.lineWidth = 8; g.strokeStyle = 'rgba(0,0,0,.75)'; g.fillStyle = '#fff';
+  lines.forEach((line, n) => {
+    const y = 12 + size * 1.3 * (n + 0.5);
+    g.strokeText(line, w / 2, y, w - 16); g.fillText(line, w / 2, y, w - 16);
+  });
+  return c;
+}
+
+function render() {
+  const [w, h] = fit(bitmap.width, bitmap.height, MAX_W, MAX_H);
+  const picture = enhance(scaled(bitmap, w, h), +$('sharp').value, $('bright').value / 100);
+  return framed($('boost').checked ? vivid(picture) : picture, $('frame').value);
+}
+
+// Text and stickers on a transparent picture the same shape as the result; null when there are none.
+function overlay(w, h) {
+  const text = textImage();
+  if (!text && !stuck.length) return null;
+  const c = canvasOf(w, h), g = c.getContext('2d');
+  if (text) {
+    const s = Math.min(w / 720, w * 0.92 / text.width), place = { top: 0.175, middle: 0.5, bottom: 0.825 }[$('position').value];
+    g.drawImage(text, (w - text.width * s) / 2, h * place - text.height * s / 2, text.width * s, text.height * s);
+  }
+  g.font = `${Math.round(w * 0.18)}px system-ui, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
+  stuck.forEach(t => g.fillText(t.e, t.x * w, t.y * h));
+  return c;
+}
+
+// The shape of the result, so the preview and the exported picture line up.
+function outputSize() {
+  if (bitmap) { const [w, h] = fit(bitmap.width, bitmap.height, MAX_W, MAX_H); return $('frame').value === 'original' ? [w, h] : [MAX_W, MAX_H]; }
+  if (slides || $('frame').value !== 'original') return [720, 1280];
+  return video && video.videoWidth ? fit(video.videoWidth, video.videoHeight, 720, 1280) : [720, 1280];
+}
+
+let base = null;    // what is under the text: a canvas, a video or a slide
+function show() {
+  const [w, h] = outputSize(), box = $('frame-box') || Object.assign(document.createElement('div'), { id: 'frame-box' });
+  box.style.width = `min(100%, ${(60 * w / h).toFixed(2)}vh)`; box.style.aspectRatio = `${w} / ${h}`;
+  if (base.parentNode !== box) { box.textContent = ''; box.append(base); }
+  if (base.tagName !== 'CANVAS') base.style.objectFit = $('frame').value === 'fill' ? 'cover' : 'contain';
+  box.querySelector('.over')?.remove();
+  const top = overlay(w, h);
+  if (top) { top.className = 'over'; box.append(top); }
+  if (!box.parentNode) $('stage').append(box);
+}
+function preview() { base = render(); show(); $('out').textContent = ''; }
+['sharp', 'bright'].forEach(id => $(id).addEventListener('change', () => bitmap && preview()));
+$('boost').addEventListener('change', () => bitmap && preview());
+$('frame').addEventListener('change', () => { if (bitmap) preview(); else if (base) show(); });
+['text', 'position'].forEach(id => $(id).addEventListener('input', () => base && show()));
+
+for (const e of ['❤️', '😂', '🔥', '🎉', '🙏', '😍', '🎂', '✨', '👍', '💯']) {
+  const b = Object.assign(document.createElement('button'), { type: 'button', textContent: e });
+  b.onclick = () => { if (base && stuck.length < 20) { stuck.push({ e, x: 0.5, y: 0.3 + (stuck.length % 5) * 0.1 }); show(); } };
+  $('stickers').append(b);
+}
+const clear = Object.assign(document.createElement('button'), { type: 'button', textContent: '✖', title: 'Remove stickers' });
+clear.onclick = () => { stuck = []; if (base) show(); };
+$('stickers').append(clear);
+
+let dragged = null;
+const at = e => { const r = $('frame-box').getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, ratio: r.width / r.height }; };
+$('stage').addEventListener('pointerdown', e => {
+  if (!$('frame-box')) return;
+  const p = at(e);
+  dragged = [...stuck].reverse().find(t => Math.abs(t.x - p.x) < 0.12 && Math.abs(t.y - p.y) < 0.12 * p.ratio) || null;
+  if (dragged) { e.preventDefault(); $('stage').setPointerCapture(e.pointerId); }
+});
+$('stage').addEventListener('pointermove', e => {
+  if (!dragged) return;
+  const p = at(e); dragged.x = Math.min(1, Math.max(0, p.x)); dragged.y = Math.min(1, Math.max(0, p.y)); show();
+});
+$('stage').addEventListener('pointerup', () => { dragged = null; });
+$('stage').addEventListener('pointercancel', () => { dragged = null; });
+$('as-video').addEventListener('change', () => { $('music-tools').hidden = !$('as-video').checked; $('keep-row').hidden = true; });
+
+const clock = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+function trimRange(duration) {
+  if (!isFinite(duration)) return;
+  $('from').max = $('to').max = duration; $('from').value = 0; $('to').value = duration;
+  $('from-at').textContent = '0:00'; $('to-at').textContent = clock(duration);
+}
+['from', 'to'].forEach(id => $(id).addEventListener('input', () => {
+  const at = +$(id).value;
+  $(`${id}-at`).textContent = clock(at);
+  if (video) video.currentTime = at;
+}));
+
+const base64 = blob => new Promise((ok, no) => {
+  const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1]); r.onerror = no; r.readAsDataURL(blob);
+});
+
+// Phone app: results are real files, shared through the system share sheet or saved to the gallery.
+function nativeResult(paths, label) {
+  const li = document.createElement('li'), row = document.createElement('div');
+  li.textContent = label; row.className = 'row';
+  const button = (text, run) => {
+    const b = Object.assign(document.createElement('button'), { className: 'act', textContent: text });
+    b.onclick = () => run().catch(e => { if (!/cancel/i.test(e.message || '')) say(e.message || 'That did not work.'); });
+    row.append(b);
+  };
+  // Android can open WhatsApp directly; iPhone only offers its share sheet.
+  button('Share to WhatsApp', () => android ? plugin('ClearVideo').whatsapp({ paths }) : plugin('Share').share({ files: paths }));
+  if (android) button('Other apps', () => plugin('Share').share({ files: paths }));
+  button('Save', async () => { for (const path of paths) await plugin('ClearVideo').save({ path }); say('Saved to your gallery.'); });
+  li.append(row); $('out').append(li);
+}
+
+function result(blob, name, note) {
+  const li = document.createElement('li'), row = document.createElement('div');
+  li.textContent = `${name} · ${(blob.size / 1048576).toFixed(1)} MB${note ? ' · ' + note : ''}`;
+  row.className = 'row';
+  const f = new File([blob], name, { type: blob.type });
+  if (navigator.canShare && navigator.canShare({ files: [f] })) {
+    const b = Object.assign(document.createElement('button'), { className: 'act', textContent: 'Share to WhatsApp' });
+    b.onclick = () => navigator.share({ files: [f] }).catch(() => {});
+    row.append(b);
+  }
+  row.append(Object.assign(document.createElement('a'), { className: 'act', textContent: 'Download', href: url(blob), download: name }));
+  li.append(row); $('out').append(li);
+}
+
+const mp4Type = () => ['video/mp4;codecs=avc1.64002A,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a', 'video/mp4']
+  .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+
+let audio = null;
+async function videoClips() {
+  const type = mp4Type();
+  if (!type) throw new Error("This browser can't write MP4 video. Update Chrome or Safari and try again.");
+  if (!isFinite(video.duration)) throw new Error("This video's length can't be read.");
+  const [w, h] = fit(video.videoWidth, video.videoHeight, 720, 1280);   // keeps a clip near 15 MB
+  const c = canvasOf(w, h), g = c.getContext('2d');
+  if (!audio) {                                        // must be created from a tap (iOS)
+    const ctx = new AudioContext(); audio = { ctx };
+  }
+  await audio.ctx.resume();
+  const dest = audio.ctx.createMediaStreamDestination();
+  const source = audio.ctx.createMediaElementSource(video);
+  source.connect(dest);
+  const stream = new MediaStream([...c.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+  const total = video.duration, count = Math.ceil((total - 0.2) / CLIP) || 1;
+  video.controls = false;
+  for (let n = 0; n < count; n++) {
+    await new Promise(ok => { video.onseeked = ok; video.currentTime = n * CLIP + 0.001; });
+    const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 1.8e6, audioBitsPerSecond: 128e3 });
+    const chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+    const stopped = new Promise(ok => { rec.onstop = ok; });
+    const end = Math.min(total, (n + 1) * CLIP);
+    g.drawImage(video, 0, 0, w, h); rec.start(1000); await video.play();
+    await new Promise(ok => (function frame() {
+      g.drawImage(video, 0, 0, w, h);
+      say(`Preparing clip ${n + 1} of ${count}: ${Math.floor(video.currentTime)}s of ${Math.ceil(total)}s. Keep this screen open.`);
+      if (video.currentTime >= end || video.ended) return ok();
+      requestAnimationFrame(frame);
+    })());
+    video.pause(); rec.stop(); await stopped;
+    result(new Blob(chunks, { type: 'video/mp4' }), `status-${n + 1}.mp4`, `clip ${n + 1} of ${count}`);
+  }
+}
+
+const cacheJpeg = async canvas => {
+  const blob = await new Promise(ok => canvas.toBlob(ok, 'image/jpeg', 0.92));
+  if (!blob) throw new Error("This photo is too large to prepare. Try a smaller one.");
+  const saved = await plugin('Filesystem').writeFile({ path: `status-${Date.now()}.jpg`, data: await base64(blob), directory: 'CACHE' });
+  return saved.uri;
+};
+
+// The chosen song as a file the phone's converter can read.
+async function cacheMusic() {
+  const song = $('music').files && $('music').files[0];
+  if (!song) return '';
+  if (song.size > 25 * 1048576) throw new Error('That music file is over 25 MB. Choose a shorter one.');
+  const ext = (song.name.split('.').pop() || 'mp3').replace(/[^a-z0-9]/gi, '').slice(0, 5);
+  const saved = await plugin('Filesystem').writeFile({ path: `music-${Date.now()}.${ext}`, data: await base64(song), directory: 'CACHE' });
+  return saved.uri;
+}
+const overlayData = () => { const top = overlay(...outputSize()); return top ? top.toDataURL('image/png').split(',')[1] : ''; };
+
+// Photos (already prepared as JPEGs) shown one after another as one video.
+async function picturesToVideo(images, each, label) {
+  const { files } = await plugin('ClearVideo').split({ images, each, frame: 'original', overlay: overlayData(), music: await cacheMusic(), boost: !!slides && $('boost').checked });
+  nativeResult([files[0].path], `${label} · ${(files[0].size / 1048576).toFixed(1)} MB`);
+}
+
+async function slideshow() {
+  say('Preparing your slideshow. Keep ClearView open.');
+  const images = [];
+  for (const photo of slides) {
+    const picture = await createImageBitmap(photo, { imageOrientation: 'from-image' });
+    const [w, h] = fit(picture.width, picture.height, MAX_W, MAX_H);
+    images.push(await cacheJpeg(framed(scaled(picture, w, h), $('frame').value === 'fill' ? 'fill' : 'fit')));
+  }
+  await picturesToVideo(images, 3, `Slideshow of ${images.length}`);
+}
+
+async function nativeClips() {
+  say('Preparing your video. Keep ClearView open.');
+  const start = +$('from').value, end = +$('to').value;
+  if (+$('to').max && end - start < 1) throw new Error('Move Start and End further apart.');
+  const { files } = await plugin('ClearVideo').split({
+    path: nativeVideo, seconds: +$('seconds').value, start, end, frame: $('frame').value,
+    overlay: overlayData(), music: await cacheMusic(), sound: $('keep-sound').checked,
+    boost: $('boost').checked
+  });
+  if (files.length > 1) nativeResult(files.map(f => f.path), `All ${files.length} clips`);
+  files.forEach((f, n) => nativeResult([f.path], `Clip ${n + 1} of ${files.length} · ${(f.size / 1048576).toFixed(1)} MB`));
+}
+
+async function pickVideo() {
+  if (busy) return;
+  try {
+    const { path } = await plugin('ClearVideo').pick();
+    if (!path) return;
+    reset(); nativeVideo = path; $('work').hidden = false; $('photo-tools').hidden = true; $('make').disabled = false;
+    $('video-tools').hidden = $('options').hidden = $('music-tools').hidden = $('keep-row').hidden = false;
+    video = Object.assign(document.createElement('video'), { controls: true, playsInline: true, preload: 'metadata' });
+    video.onloadedmetadata = () => { trimRange(video.duration); show(); };
+    video.src = window.Capacitor.convertFileSrc(path); base = video; show(); $('original').hidden = !android;
+  } catch (e) { say(e.message || "Couldn't open that video."); $('work').hidden = false; }
+}
+
+if (native) {
+  document.querySelector('label.pick').hidden = true;
+  $('native-pick').hidden = false;
+  $('as-video-row').hidden = false;
+  $('file').accept = 'image/*';
+  $('pick-photo').onclick = () => { if (!busy) { $('file').value = ''; $('file').click(); } };
+  $('pick-video').onclick = pickVideo;
+  $('pick-slides').onclick = () => { if (!busy) { $('slides').value = ''; $('slides').click(); } };
+  $('slides').onchange = async () => {
+    const chosen = [...$('slides').files].slice(0, 10);
+    if (busy || !chosen.length) return;
+    reset(); slides = chosen; $('work').hidden = false; $('photo-tools').hidden = true; $('make').disabled = false;
+    $('options').hidden = $('music-tools').hidden = false; $('keep-row').hidden = true;
+    base = Object.assign(document.createElement('img'), { src: url(chosen[0]), alt: '' }); show();
+    say(`${chosen.length} photos, 3 seconds each.`);
+  };
+  plugin('ClearVideo').addListener('progress', p => say(`Preparing clip ${p.clip} of ${p.count}${p.percent ? ': ' + p.percent + '%' : ''}. Keep ClearView open.`));
+}
+
+$('original').onclick = async () => {
+  if (busy) return;
+  try {
+    let path = nativeVideo;
+    if (!path) {
+      if (file.size > 25 * 1048576) throw new Error('That photo is over 25 MB.');
+      const ext = (file.name.split('.').pop() || 'jpg').replace(/[^a-z0-9]/gi, '').slice(0, 5);
+      path = (await plugin('Filesystem').writeFile({ path: `original-${Date.now()}.${ext}`, data: await base64(file), directory: 'CACHE' })).uri;
+    }
+    await plugin('ClearVideo').whatsapp({ paths: [path], document: true });
+  } catch (e) { say(e.message || 'That did not work.'); }
+};
+
+$('make').onclick = async () => {
+  if (busy) return;
+  busy = true; $('make').disabled = $('file').disabled = true; $('pick-photo').disabled = $('pick-video').disabled = $('pick-slides').disabled = true; $('out').textContent = ''; say('Working…');
+  try {
+    if (nativeVideo) await nativeClips();
+    else if (slides) await slideshow();
+    else if (video) await videoClips();
+    else if (native && $('as-video').checked) await picturesToVideo([await cacheJpeg(render())], 10, 'Photo as video');
+    else {
+      const c = render(), top = overlay(c.width, c.height);
+      if (top) c.getContext('2d').drawImage(top, 0, 0);
+      if (native) nativeResult([await cacheJpeg(c)], `Photo · ${c.width}×${c.height}`);
+      else {
+        const blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.92));
+        if (!blob) throw new Error("This photo is too large to prepare. Try a smaller one.");
+        result(blob, 'status.jpg', `${c.width}×${c.height}`);
+      }
+    }
+    say('Ready. Share it, then pick "My status" in WhatsApp.');
+  } catch (e) { say(e.message || 'Something went wrong. Try again.'); }
+  busy = false; $('make').disabled = $('file').disabled = false; $('pick-photo').disabled = $('pick-video').disabled = $('pick-slides').disabled = false;
+  if (video && !nativeVideo) { video.controls = true; file && reloadVideo(); }
+};
+// An audio source can be attached to a video element only once.
+function reloadVideo() {
+  const v = video.cloneNode(); v.controls = true; v.playsInline = true; video.replaceWith(v); video = v;
+}
+
