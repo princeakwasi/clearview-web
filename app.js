@@ -210,6 +210,32 @@ function nativeResult(paths, label) {
   li.append(row); $('out').append(li);
 }
 
+// Optional sending through your own ClearView server, switched on once by a setup link:
+// #server=https://...&key=...  Without it nothing ever leaves the phone.
+const sender = () => { try { return JSON.parse(localStorage.getItem('clearview-send')); } catch { return null; } };
+function setup() {
+  const q = new URLSearchParams(location.hash.slice(1)), server = q.get('server'), key = q.get('key');
+  if (!server || !key) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  let u; try { u = new URL(server); } catch { return; }
+  if (u.protocol !== 'https:' && u.hostname !== '127.0.0.1') return;
+  if (confirm(`Allow sending your photos and videos to ${u.host}?`)) localStorage.setItem('clearview-send', JSON.stringify({ server: u.origin, key }));
+}
+async function send(blob, button) {
+  const { server, key } = sender();
+  button.disabled = true; say('Sending…');
+  try {
+    const res = await fetch(`${server}/send`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': blob.type.split(';')[0] }, body: blob });
+    say((await res.json()).message);
+    button.disabled = res.ok;
+  } catch { say("Couldn't reach your ClearView server. Is the computer on?"); button.disabled = false; }
+}
+if (!native) {
+  addEventListener('hashchange', () => { setup(); location.reload(); });
+  setup();
+  if (sender()) document.querySelector('.sub').textContent = 'Prepare photos and videos so WhatsApp spoils them less. They stay on your phone unless you tap Send to my WhatsApp.';
+}
+
 function result(blob, name, note) {
   const li = document.createElement('li'), row = document.createElement('div');
   li.textContent = `${name} · ${(blob.size / 1048576).toFixed(1)} MB${note ? ' · ' + note : ''}`;
@@ -218,6 +244,11 @@ function result(blob, name, note) {
   if (navigator.canShare && navigator.canShare({ files: [f] })) {
     const b = Object.assign(document.createElement('button'), { className: 'act', textContent: 'Share to WhatsApp' });
     b.onclick = () => navigator.share({ files: [f] }).catch(() => {});
+    row.append(b);
+  }
+  if (sender()) {
+    const b = Object.assign(document.createElement('button'), { className: 'act', textContent: 'Send to my WhatsApp' });
+    b.onclick = () => send(blob, b);
     row.append(b);
   }
   row.append(Object.assign(document.createElement('a'), { className: 'act', textContent: 'Download', href: url(blob), download: name }));
