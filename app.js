@@ -9,6 +9,8 @@ const android = native && window.Capacitor.getPlatform() === 'android';
 
 const fit = (w, h, mw, mh) => { const s = Math.min(1, mw / w, mh / h); return [Math.round(w * s / 2) * 2, Math.round(h * s / 2) * 2]; };
 const say = t => { $('msg').textContent = t; };
+// Any change to the edit controls makes earlier results out of date.
+const stale = () => { if (!busy && $('out').firstChild) { $('out').textContent = ''; say('Changed. Tap Prepare for Status again.'); } };
 const canvasOf = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
 const url = blob => { const u = URL.createObjectURL(blob); urls.push(u); return u; };
 
@@ -144,7 +146,8 @@ function show() {
   if (top) { top.className = 'over'; box.append(top); }
   if (!box.parentNode) $('stage').append(box);
 }
-function preview() { base = render(); show(); $('out').textContent = ''; }
+function preview() { base = render(); show(); }
+['input', 'change'].forEach(e => $('more').addEventListener(e, stale));
 ['sharp', 'bright'].forEach(id => $(id).addEventListener('change', () => bitmap && preview()));
 $('boost').addEventListener('change', () => bitmap && preview());
 $('frame').addEventListener('change', () => { if (bitmap) preview(); else if (base) show(); });
@@ -152,11 +155,11 @@ $('frame').addEventListener('change', () => { if (bitmap) preview(); else if (ba
 
 for (const e of ['❤️', '😂', '🔥', '🎉', '🙏', '😍', '🎂', '✨', '👍', '💯']) {
   const b = Object.assign(document.createElement('button'), { type: 'button', textContent: e });
-  b.onclick = () => { if (base && stuck.length < 20) { stuck.push({ e, x: 0.5, y: 0.3 + (stuck.length % 5) * 0.1 }); show(); } };
+  b.onclick = () => { if (base && stuck.length < 20) { stuck.push({ e, x: 0.5, y: 0.3 + (stuck.length % 5) * 0.1 }); stale(); show(); } };
   $('stickers').append(b);
 }
 const clear = Object.assign(document.createElement('button'), { type: 'button', textContent: '✖', title: 'Remove stickers' });
-clear.onclick = () => { stuck = []; if (base) show(); };
+clear.onclick = () => { stuck = []; stale(); if (base) show(); };
 $('stickers').append(clear);
 
 let dragged = null;
@@ -169,7 +172,7 @@ $('stage').addEventListener('pointerdown', e => {
 });
 $('stage').addEventListener('pointermove', e => {
   if (!dragged) return;
-  const p = at(e); dragged.x = Math.min(1, Math.max(0, p.x)); dragged.y = Math.min(1, Math.max(0, p.y)); show();
+  stale(); const p = at(e); dragged.x = Math.min(1, Math.max(0, p.x)); dragged.y = Math.min(1, Math.max(0, p.y)); show();
 });
 $('stage').addEventListener('pointerup', () => { dragged = null; });
 $('stage').addEventListener('pointercancel', () => { dragged = null; });
