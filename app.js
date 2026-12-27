@@ -264,6 +264,13 @@ async function videoClips() {
   if (!type) throw new Error("This browser can't write MP4 video. Update Chrome or Safari and try again.");
   if (!isFinite(video.duration)) throw new Error("This video's length can't be read.");
   const [w, h] = fit(video.videoWidth, video.videoHeight, 720, 1280);   // keeps a clip near 15 MB
+  const total = video.duration;
+  // A small MP4 that needs no edit goes out untouched: re-encoding could only make it bigger.
+  if (file.type === 'video/mp4' && total <= CLIP && file.size <= 16e6 && file.size * 8 / total <= 1.93e6 &&
+      video.videoWidth <= w + 1 && video.videoHeight <= h + 1 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
+    return result(file, 'status-1.mp4', 'already small, unchanged');
+  // Never ask for more bits than the original has.
+  const bits = Math.min(1.8e6, Math.max(3e5, file.size * 8 / total - 128e3));
   const c = canvasOf(w, h), g = c.getContext('2d');
   if (!audio) {                                        // must be created from a tap (iOS)
     const ctx = new AudioContext(); audio = { ctx };
@@ -273,11 +280,11 @@ async function videoClips() {
   const source = audio.ctx.createMediaElementSource(video);
   source.connect(dest);
   const stream = new MediaStream([...c.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
-  const total = video.duration, count = Math.ceil((total - 0.2) / CLIP) || 1;
+  const count = Math.ceil((total - 0.2) / CLIP) || 1;
   video.controls = false;
   for (let n = 0; n < count; n++) {
     await new Promise(ok => { video.onseeked = ok; video.currentTime = n * CLIP + 0.001; });
-    const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 1.8e6, audioBitsPerSecond: 128e3 });
+    const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: bits, audioBitsPerSecond: 128e3 });
     const chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
     const stopped = new Promise(ok => { rec.onstop = ok; });
     const end = Math.min(total, (n + 1) * CLIP);
@@ -399,8 +406,13 @@ $('make').onclick = async () => {
       if (top) c.getContext('2d').drawImage(top, 0, 0);
       if (native) nativeResult([await cacheJpeg(c)], `Photo · ${c.width}×${c.height}`);
       else {
-        const blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.92));
-        if (!blob) throw new Error("This photo is too large to prepare. Try a smaller one.");
+        // Lower the JPEG quality step by step while the result is bigger than the original.
+        let blob;
+        for (const quality of [0.92, 0.86, 0.8, 0.74]) {
+          blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', quality));
+          if (!blob) throw new Error("This photo is too large to prepare. Try a smaller one.");
+          if (blob.size <= file.size) break;
+        }
         result(blob, 'status.jpg', `${c.width}×${c.height}`);
       }
     }
