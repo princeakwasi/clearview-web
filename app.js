@@ -1,6 +1,8 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const MAX_W = 1080, MAX_H = 1920, CLIP = 60;   // CLIP: browser version only          // status frame and clip length (seconds)
+const MAX_W = 1080, MAX_H = 1920, CLIP = 60;
+// WhatsApp has been measured leaving light video untouched (about 830 kb/s) and re-encoding heavier video hard.
+const VIDEO_BITS = 700e3, LIGHT_TOTAL = 900e3, STILL_BITS = 400e3, STILL_SECONDS = 5;   // CLIP: browser version only          // status frame and clip length (seconds)
 let file = null, bitmap = null, video = null, urls = [], busy = false, nativeVideo = null;
 let slides = null, stuck = [];          // slideshow photos; stickers as {e, x, y} with x, y from 0 to 1
 const native = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
@@ -17,7 +19,7 @@ const url = blob => { const u = URL.createObjectURL(blob); urls.push(u); return 
 function reset() {
   urls.forEach(URL.revokeObjectURL); urls = []; $('original').hidden = true; $('more').open = false;
   $('out').textContent = ''; $('stage').textContent = ''; say(''); bitmap = video = nativeVideo = slides = null; stuck = []; $('music').value = ''; $('text').value = ''; $('music-tools').hidden = true;
-  $('video-tools').hidden = true; $('as-video').checked = false; $('from').max = $('to').max = $('from').value = $('to').value = 0;
+  $('video-tools').hidden = true; $('from').max = $('to').max = $('from').value = $('to').value = 0;
   $('from-at').textContent = '0s'; $('to-at').textContent = 'end';
 }
 
@@ -34,6 +36,7 @@ $('file').addEventListener('change', async e => {
       $('photo-tools').hidden = $('options').hidden = $('more').hidden = false;
       bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
       preview(); $('original').hidden = !android;
+      if (native) { $('music-tools').hidden = false; $('keep-row').hidden = true; }
     }
     $('make').disabled = false;
   } catch { say("This phone can't open that file. Try a JPG, PNG or MP4."); }
@@ -176,7 +179,6 @@ $('stage').addEventListener('pointermove', e => {
 });
 $('stage').addEventListener('pointerup', () => { dragged = null; });
 $('stage').addEventListener('pointercancel', () => { dragged = null; });
-$('as-video').addEventListener('change', () => { $('music-tools').hidden = !$('as-video').checked; $('keep-row').hidden = true; });
 
 const clock = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
 function trimRange(duration) {
@@ -266,11 +268,11 @@ async function videoClips() {
   const [w, h] = fit(video.videoWidth, video.videoHeight, 720, 1280);   // keeps a clip near 15 MB
   const total = video.duration;
   // A small MP4 that needs no edit goes out untouched: re-encoding could only make it bigger.
-  if (file.type === 'video/mp4' && total <= CLIP && file.size <= 16e6 && file.size * 8 / total <= 1.93e6 &&
-      video.videoWidth <= w + 1 && video.videoHeight <= h + 1 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
+  if (file.type === 'video/mp4' && total <= CLIP && file.size * 8 / total <= LIGHT_TOTAL &&
+      Math.min(video.videoWidth, video.videoHeight) <= 1081 && Math.max(video.videoWidth, video.videoHeight) <= 1921 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
     return result(file, 'status-1.mp4', 'already small, unchanged');
   // Never ask for more bits than the original has.
-  const bits = Math.min(1.8e6, Math.max(3e5, file.size * 8 / total - 128e3));
+  let bits = Math.min(VIDEO_BITS, Math.max(25e4, file.size * 8 / total - 128e3));
   const c = canvasOf(w, h), g = c.getContext('2d');
   if (!audio) {                                        // must be created from a tap (iOS)
     const ctx = new AudioContext(); audio = { ctx };
@@ -281,6 +283,7 @@ async function videoClips() {
   source.connect(dest);
   const stream = new MediaStream([...c.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
   const count = Math.ceil((total - 0.2) / CLIP) || 1;
+  let again = false;
   video.controls = false;
   for (let n = 0; n < count; n++) {
     await new Promise(ok => { video.onseeked = ok; video.currentTime = n * CLIP + 0.001; });
@@ -296,8 +299,34 @@ async function videoClips() {
       requestAnimationFrame(frame);
     })());
     video.pause(); rec.stop(); await stopped;
-    result(new Blob(chunks, { type: 'video/mp4' }), `status-${n + 1}.mp4`, `clip ${n + 1} of ${count}`);
+    const blob = new Blob(chunks, { type: 'video/mp4' }), rate = blob.size * 8 / Math.max(1, end - n * CLIP);
+    // Some phones overshoot the rate they are asked for: record that clip once more, lower.
+    if (rate > LIGHT_TOTAL && !again) { again = true; bits = Math.max(2e5, bits * VIDEO_BITS / rate); n--; continue; }
+    again = false;
+    result(blob, `status-${n + 1}.mp4`, `clip ${n + 1} of ${count}${rate > LIGHT_TOTAL ? ' · WhatsApp may still compress this one' : ''}`);
   }
+}
+
+// A photo posted as a photo gets shrunk by WhatsApp; the same photo as a light, still video is left alone.
+async function stillVideo(canvas) {
+  const type = mp4Type();
+  if (!type) return;
+  const c = canvasOf(canvas.width, canvas.height), g = c.getContext('2d');
+  g.drawImage(canvas, 0, 0);
+  const stream = c.captureStream(30);
+  const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: STILL_BITS });
+  const chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+  const stopped = new Promise(ok => { rec.onstop = ok; });
+  say('Making the sharp video version. Keep this screen open.');
+  rec.start(1000);
+  const until = performance.now() + STILL_SECONDS * 1000;
+  await new Promise(ok => (function frame() {
+    g.drawImage(canvas, 0, 0);
+    if (performance.now() >= until) return ok();
+    requestAnimationFrame(frame);
+  })());
+  rec.stop(); await stopped; stream.getTracks().forEach(t => t.stop());
+  result(new Blob(chunks, { type: 'video/mp4' }), 'status-photo.mp4', 'video version, sharpest on Status');
 }
 
 const cacheJpeg = async canvas => {
@@ -364,7 +393,6 @@ async function pickVideo() {
 if (native) {
   document.querySelector('label.pick').hidden = true;
   $('native-pick').hidden = false;
-  $('as-video-row').hidden = false;
   $('file').accept = 'image/*';
   $('pick-photo').onclick = () => { if (!busy) { $('file').value = ''; $('file').click(); } };
   $('pick-video').onclick = pickVideo;
@@ -400,11 +428,16 @@ $('make').onclick = async () => {
     if (nativeVideo) await nativeClips();
     else if (slides) await slideshow();
     else if (video) await videoClips();
-    else if (native && $('as-video').checked) await picturesToVideo([await cacheJpeg(render())], 10, 'Photo as video');
     else {
       const c = render(), top = overlay(c.width, c.height);
       if (top) c.getContext('2d').drawImage(top, 0, 0);
-      if (native) nativeResult([await cacheJpeg(c)], `Photo · ${c.width}×${c.height}`);
+      if (native) {
+        const path = await cacheJpeg(c);
+        // The words and stickers are already drawn on this picture, so no second overlay.
+        const { files } = await plugin('ClearVideo').split({ images: [path], each: STILL_SECONDS, frame: 'original', overlay: '', music: await cacheMusic() });
+        nativeResult([files[0].path], `Video version, sharpest on Status · ${(files[0].size / 1048576).toFixed(1)} MB`);
+        nativeResult([path], `Photo · ${c.width}×${c.height}`);
+      }
       else {
         // Lower the JPEG quality step by step while the result is bigger than the original.
         let blob;
@@ -414,9 +447,10 @@ $('make').onclick = async () => {
           if (blob.size <= file.size) break;
         }
         result(blob, 'status.jpg', `${c.width}×${c.height}`);
+        await stillVideo(c);
       }
     }
-    say('Ready. Share it, then pick "My status" in WhatsApp.');
+    say('Ready. For the best quality, send it to your own WhatsApp chat with HD on, then forward it to "My status".');
   } catch (e) { say(e.message || 'Something went wrong. Try again.'); }
   busy = false; $('make').disabled = $('file').disabled = false; $('pick-photo').disabled = $('pick-video').disabled = $('pick-slides').disabled = false;
   if (video && !nativeVideo) { video.controls = true; file && reloadVideo(); }
