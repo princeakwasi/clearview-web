@@ -219,35 +219,79 @@ function nativeResult(paths, label) {
   li.append(row); $('out').append(li);
 }
 
-// Optional sending through your own ClearView server, switched on once by a setup link:
-// #server=https://...&key=...  (the phone apps ask you to paste it). Without it nothing ever leaves the phone.
-const sender = () => { try { return JSON.parse(localStorage.getItem('clearview-send')); } catch { return null; } };
-// Takes the setup link (or the part after #). Returns true when a server was saved.
-function connect(link) {
-  const q = new URLSearchParams(String(link).split('#').pop().trim()), server = q.get('server'), key = q.get('key');
-  if (!server || !key) return false;
-  let u; try { u = new URL(server); } catch { return false; }
-  if (u.protocol !== 'https:' && u.hostname !== '127.0.0.1') return false;
-  if (!confirm(`Allow sending your photos and videos to ${u.host}?`)) return false;
-  localStorage.setItem('clearview-send', JSON.stringify({ server: u.origin, key }));
-  return true;
+// Sending goes through your own ClearView server. She signs in once with a code sent to her WhatsApp.
+const SERVER = '';    // fill in once the server has its public address
+const read = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
+const sender = () => read('clearview-send');                    // { server, key, number } once signed in
+const serverUrl = () => read('clearview-server') || SERVER;
+// Accepts only a secure address (or this computer, for testing).
+function cleanServer(text) {
+  try { const u = new URL(String(text).trim()); return u.protocol === 'https:' || u.hostname === '127.0.0.1' ? u.origin : ''; } catch { return ''; }
 }
+// A setup link (…#server=https://…) tells the web app where the server is.
 function setup() {
-  if (!location.hash) return;
-  const link = location.hash;
-  if (!link.includes('server=')) return;
+  if (!location.hash.includes('server=')) return;
+  const server = cleanServer(new URLSearchParams(location.hash.slice(1)).get('server'));
   history.replaceState(null, '', location.pathname + location.search);
-  connect(link);
+  if (server && server !== serverUrl() && confirm(`Allow sending your photos and videos to ${new URL(server).host}?`)) {
+    localStorage.setItem('clearview-server', JSON.stringify(server));
+    localStorage.removeItem('clearview-send');                  // a different server needs a new sign-in
+  }
 }
+
+const tell = text => { $('login-msg').textContent = text; };
+function showLogin(show) {
+  $('login').hidden = !show; $('app').hidden = show;
+  if (show) { $('server-row').hidden = !!serverUrl(); $('number-form').hidden = false; $('code-form').hidden = true; tell(''); }
+  else $('account').textContent = sender() ? `Log out (+${sender().number})` : 'Sign in';
+}
+// "+49 151…" and "0049 151…" both become 49151…; a number without its country code is refused.
+function digits(text) {
+  const n = String(text).replace(/[\s()\-./]/g, '').replace(/^(\+|00)/, '');
+  return /^[1-9]\d{7,14}$/.test(n) ? n : '';
+}
+async function ask(path, body) {
+  const res = await fetch(`${asked.server}${path}`, { method: 'POST', body: JSON.stringify(body) });
+  return [res.ok, await res.json()];
+}
+let asked = null;    // { server, number } while waiting for the code
+$('number-form').onsubmit = async e => {
+  e.preventDefault();
+  const number = digits($('number').value), server = serverUrl() || cleanServer($('server').value);
+  if (!number) return tell('Type your number with its country code, like +49 or +233.');
+  if (!server) return tell($('server-row').hidden ? 'Sending is not set up yet.' : 'Type the address of your ClearView server (https://…). No server yet? Skip for now.');
+  asked = { server, number }; tell('Asking for a code…');
+  try {
+    const [ok, data] = await ask('/auth/request', { number });
+    tell(data.message);
+    if (ok) { $('code-form').hidden = false; $('code').value = ''; $('code').focus(); }
+  } catch { tell("Couldn't reach your ClearView server. Is the computer on?"); }
+};
+$('code-form').onsubmit = async e => {
+  e.preventDefault(); tell('Checking…');
+  try {
+    const [ok, data] = await ask('/auth/verify', { number: asked.number, code: $('code').value.trim() });
+    if (!ok) return tell(data.message);
+    localStorage.setItem('clearview-server', JSON.stringify(asked.server));
+    localStorage.setItem('clearview-send', JSON.stringify({ server: asked.server, key: data.token, number: asked.number }));
+    showLogin(false);
+  } catch { tell("Couldn't reach your ClearView server. Is the computer on?"); }
+};
+$('skip').onclick = () => { sessionStorage.setItem('clearview-skip', '1'); showLogin(false); };
+$('account').onclick = () => {
+  const s = sender();
+  if (s) {
+    fetch(`${s.server}/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${s.key}` } }).catch(() => {});
+    localStorage.removeItem('clearview-send');
+  }
+  showLogin(true);
+};
+
 // The button under every result. The first tap asks for the setup link if this phone has none.
 function sendButton(blobs) {
   const b = Object.assign(document.createElement('button'), { type: 'button', className: 'act', textContent: 'Send to my WhatsApp' });
   b.onclick = async () => {
-    if (!sender()) {
-      const link = prompt('Sending needs your ClearView computer. Paste the setup link:');
-      if (!link) return;
-      if (!connect(link)) return say("That setup link didn't work.");
-    }
+    if (!sender()) return showLogin(true);          // come back and tap Send again
     b.disabled = true; say('Sending…');
     try {
       let sent = true;
@@ -262,6 +306,7 @@ async function send(blob) {
   try {
     const res = await fetch(`${server}/send`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': blob.type.split(';')[0] }, body: blob });
     say((await res.json()).message);
+    if (res.status === 401) { localStorage.removeItem('clearview-send'); showLogin(true); }
     return res.ok;
   } catch { say("Couldn't reach your ClearView server. Is the computer on?"); return false; }
 }
@@ -271,7 +316,7 @@ if (!native) {
     content: "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' blob: https: http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'" }));
   addEventListener('hashchange', () => { setup(); location.reload(); });
   setup();
-  if (sender()) document.querySelector('.sub').textContent = 'Prepare photos and videos so WhatsApp spoils them less. They stay on your phone unless you tap Send to my WhatsApp.';
+  if (serverUrl()) document.querySelector('.sub').textContent = 'Prepare photos and videos so WhatsApp spoils them less. They stay on your phone unless you tap Send to my WhatsApp.';
 }
 
 function result(blob, name, note) {
@@ -303,6 +348,10 @@ async function videoClips() {
   if (file.type === 'video/mp4' && total <= CLIP && file.size * 8 / total <= LIGHT_TOTAL &&
       Math.min(video.videoWidth, video.videoHeight) <= 1081 && Math.max(video.videoWidth, video.videoHeight) <= 1921 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
     return result(file, 'status-1.mp4', 'already small, unchanged');
+  // A light video just over the clip length: offer it whole as well, since re-recording can make it bigger.
+  if (file.type === 'video/mp4' && total > CLIP && total <= 90 && file.size * 8 / total <= LIGHT_TOTAL &&
+      Math.min(video.videoWidth, video.videoHeight) <= 1081 && Math.max(video.videoWidth, video.videoHeight) <= 1921 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
+    result(file, 'status-whole.mp4', 'your original in one piece, if your Status takes 90 seconds; otherwise use the clips below');
   // Never ask for more bits than the original has.
   let bits = Math.min(VIDEO_BITS, Math.max(25e4, file.size * 8 / total - 128e3));
   const c = canvasOf(w, h), g = c.getContext('2d');
@@ -492,3 +541,5 @@ function reloadVideo() {
   const v = video.cloneNode(); v.controls = true; v.playsInline = true; video.replaceWith(v); video = v;
 }
 
+
+showLogin(!sender() && !sessionStorage.getItem('clearview-skip'));
