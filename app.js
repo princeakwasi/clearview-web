@@ -242,12 +242,36 @@ function setup() {
 const tell = text => { $('login-msg').textContent = text; };
 function showLogin(show) {
   $('login').hidden = !show; $('app').hidden = show;
-  if (show) { $('server-row').hidden = !!serverUrl(); $('number-form').hidden = false; $('code-form').hidden = true; tell(''); }
+  if (show) { $('skip').hidden = !!serverUrl(); $('number-form').hidden = false; $('code-form').hidden = true; tell(''); }
   else $('account').textContent = sender() ? `Log out (+${sender().number})` : 'Sign in';
 }
-// "+49 151…" and "0049 151…" both become 49151…; a number without its country code is refused.
+// The country is picked from the phone's time zone (then its language), and can be changed.
+const CODES = { GH: '233', NG: '234', CI: '225', TG: '228', BJ: '229', BF: '226', SN: '221', LR: '231', SL: '232', CM: '237',
+  KE: '254', UG: '256', TZ: '255', RW: '250', ZA: '27', ZM: '260', ZW: '263', ET: '251', EG: '20', MA: '212',
+  GB: '44', IE: '353', DE: '49', AT: '43', CH: '41', FR: '33', BE: '32', NL: '31', ES: '34', PT: '351', IT: '39',
+  SE: '46', NO: '47', DK: '45', FI: '358', PL: '48', US: '1', CA: '1', BR: '55', IN: '91', PK: '92', CN: '86',
+  JP: '81', AU: '61', NZ: '64', PH: '63', MY: '60', SG: '65', MX: '52', AE: '971', SA: '966', QA: '974', TR: '90' };
+const ZONES = { Accra: 'GH', Lagos: 'NG', Abidjan: 'CI', Lome: 'TG', 'Porto-Novo': 'BJ', Ouagadougou: 'BF', Dakar: 'SN',
+  Monrovia: 'LR', Freetown: 'SL', Douala: 'CM', Nairobi: 'KE', Kampala: 'UG', Dar_es_Salaam: 'TZ', Kigali: 'RW',
+  Johannesburg: 'ZA', Lusaka: 'ZM', Harare: 'ZW', Addis_Ababa: 'ET', Cairo: 'EG', Casablanca: 'MA', London: 'GB',
+  Dublin: 'IE', Berlin: 'DE', Vienna: 'AT', Zurich: 'CH', Paris: 'FR', Brussels: 'BE', Amsterdam: 'NL', Madrid: 'ES',
+  Lisbon: 'PT', Rome: 'IT', Stockholm: 'SE', Oslo: 'NO', Copenhagen: 'DK', Helsinki: 'FI', Warsaw: 'PL',
+  Istanbul: 'TR', Dubai: 'AE', Riyadh: 'SA', Qatar: 'QA', Tokyo: 'JP', Shanghai: 'CN', Kolkata: 'IN', Calcutta: 'IN',
+  Karachi: 'PK', Auckland: 'NZ', Manila: 'PH', Kuala_Lumpur: 'MY', Singapore: 'SG', Mexico_City: 'MX', New_York: 'US', Chicago: 'US', Denver: 'US', Los_Angeles: 'US', Toronto: 'CA',
+  Sao_Paulo: 'BR', Sydney: 'AU' };
+function homeCountry() {
+  const city = (Intl.DateTimeFormat().resolvedOptions().timeZone || '').split('/').pop();
+  const region = (navigator.language || '').split('-')[1];
+  return ZONES[city] || (CODES[region] ? region : 'GH');
+}
+const countryName = new Intl.DisplayNames(undefined, { type: 'region' });
+$('country').append(...Object.keys(CODES).map(c => new Option(`${countryName.of(c)} +${CODES[c]}`, c)).sort((a, b) => a.text.localeCompare(b.text)));
+$('country').value = homeCountry();
+// "+44…" and "0044…" are taken as typed; otherwise the chosen country's code goes in front.
 function digits(text) {
-  const n = String(text).replace(/[\s()\-./]/g, '').replace(/^(\+|00)/, '');
+  let n = String(text).replace(/[\s()\-./]/g, '');
+  if (/^(\+|00)/.test(n)) n = n.replace(/^(\+|00)/, '');
+  else if (n) n = CODES[$('country').value] + ($('country').value === 'IT' ? n : n.replace(/^0/, ''));
   return /^[1-9]\d{7,14}$/.test(n) ? n : '';
 }
 async function ask(path, body) {
@@ -257,9 +281,9 @@ async function ask(path, body) {
 let asked = null;    // { server, number } while waiting for the code
 $('number-form').onsubmit = async e => {
   e.preventDefault();
-  const number = digits($('number').value), server = serverUrl() || cleanServer($('server').value);
-  if (!number) return tell('Type your number with its country code, like +49 or +233.');
-  if (!server) return tell($('server-row').hidden ? 'Sending is not set up yet.' : 'Type the address of your ClearView server (https://…). No server yet? Skip for now.');
+  const number = digits($('number').value), server = serverUrl();
+  if (!number) return tell('Check the number. Pick your country, then type your number.');
+  if (!server) return tell('Sign-in is not switched on yet. Skip for now.');
   asked = { server, number }; tell('Asking for a code…');
   try {
     const [ok, data] = await ask('/auth/request', { number });
@@ -542,4 +566,5 @@ function reloadVideo() {
 }
 
 
-showLogin(!sender() && !sessionStorage.getItem('clearview-skip'));
+// Sign-in comes first. Until there is a server to sign in to, it can be skipped, so nobody is locked out.
+showLogin(!sender() && (!!serverUrl() || !sessionStorage.getItem('clearview-skip')));
