@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const MAX_W = 1080, MAX_H = 1920, CLIP = 60;
 // WhatsApp has been measured leaving light video untouched (about 830 kb/s) and re-encoding heavier video hard.
-const VIDEO_BITS = 450e3, LIGHT_TOTAL = 600e3, TARGET_TOTAL = 600e3, STILL_BITS = 400e3, STILL_SECONDS = 5;   // CLIP: browser version only          // status frame and clip length (seconds)
+const VIDEO_BITS = 600e3, LIGHT_TOTAL = 750e3, TARGET_TOTAL = 750e3, STILL_BITS = 400e3, STILL_SECONDS = 5;   // CLIP: browser version only          // status frame and clip length (seconds)
 let file = null, bitmap = null, video = null, urls = [], busy = false, nativeVideo = null;
 let slides = null, stuck = [];          // slideshow photos; stickers as {e, x, y} with x, y from 0 to 1
 const native = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
