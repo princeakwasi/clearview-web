@@ -209,28 +209,59 @@ function nativeResult(paths, label) {
   button('Share to WhatsApp', () => android ? plugin('ClearVideo').whatsapp({ paths }) : plugin('Share').share({ files: paths }));
   if (android) button('Other apps', () => plugin('Share').share({ files: paths }));
   button('Save', async () => { for (const path of paths) await plugin('ClearVideo').save({ path }); say('Saved to your gallery.'); });
+  // The server needs the file itself, so read it back from the phone first.
+  row.append(sendButton(() => Promise.all(paths.map(async path => {
+    const data = await (await fetch(window.Capacitor.convertFileSrc(path))).arrayBuffer();
+    return new Blob([data], { type: path.endsWith('.mp4') ? 'video/mp4' : 'image/jpeg' });
+  }))));
   li.append(row); $('out').append(li);
 }
 
 // Optional sending through your own ClearView server, switched on once by a setup link:
-// #server=https://...&key=...  Without it nothing ever leaves the phone.
+// #server=https://...&key=...  (the phone apps ask you to paste it). Without it nothing ever leaves the phone.
 const sender = () => { try { return JSON.parse(localStorage.getItem('clearview-send')); } catch { return null; } };
-function setup() {
-  const q = new URLSearchParams(location.hash.slice(1)), server = q.get('server'), key = q.get('key');
-  if (!server || !key) return;
-  history.replaceState(null, '', location.pathname + location.search);
-  let u; try { u = new URL(server); } catch { return; }
-  if (u.protocol !== 'https:' && u.hostname !== '127.0.0.1') return;
-  if (confirm(`Allow sending your photos and videos to ${u.host}?`)) localStorage.setItem('clearview-send', JSON.stringify({ server: u.origin, key }));
+// Takes the setup link (or the part after #). Returns true when a server was saved.
+function connect(link) {
+  const q = new URLSearchParams(String(link).split('#').pop().trim()), server = q.get('server'), key = q.get('key');
+  if (!server || !key) return false;
+  let u; try { u = new URL(server); } catch { return false; }
+  if (u.protocol !== 'https:' && u.hostname !== '127.0.0.1') return false;
+  if (!confirm(`Allow sending your photos and videos to ${u.host}?`)) return false;
+  localStorage.setItem('clearview-send', JSON.stringify({ server: u.origin, key }));
+  return true;
 }
-async function send(blob, button) {
+function setup() {
+  if (!location.hash) return;
+  const link = location.hash;
+  if (!link.includes('server=')) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  connect(link);
+}
+// The button under every result. The first tap asks for the setup link if this phone has none.
+function sendButton(blobs) {
+  const b = Object.assign(document.createElement('button'), { type: 'button', className: 'act', textContent: 'Send to my WhatsApp' });
+  b.onclick = async () => {
+    if (!sender()) {
+      const link = prompt('Sending needs your ClearView computer. Paste the setup link:');
+      if (!link) return;
+      if (!connect(link)) return say("That setup link didn't work.");
+    }
+    b.disabled = true; say('Sending…');
+    try {
+      let sent = true;
+      for (const blob of await blobs()) if (!(sent = await send(blob))) break;
+      b.disabled = sent;
+    } catch { say('That file could not be read. Prepare it again.'); b.disabled = false; }
+  };
+  return b;
+}
+async function send(blob) {
   const { server, key } = sender();
-  button.disabled = true; say('Sending…');
   try {
     const res = await fetch(`${server}/send`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': blob.type.split(';')[0] }, body: blob });
     say((await res.json()).message);
-    button.disabled = res.ok;
-  } catch { say("Couldn't reach your ClearView server. Is the computer on?"); button.disabled = false; }
+    return res.ok;
+  } catch { say("Couldn't reach your ClearView server. Is the computer on?"); return false; }
 }
 if (!native) {
   addEventListener('hashchange', () => { setup(); location.reload(); });
@@ -248,11 +279,7 @@ function result(blob, name, note) {
     b.onclick = () => navigator.share({ files: [f] }).catch(() => {});
     row.append(b);
   }
-  if (sender()) {
-    const b = Object.assign(document.createElement('button'), { className: 'act', textContent: 'Send to my WhatsApp' });
-    b.onclick = () => send(blob, b);
-    row.append(b);
-  }
+  row.append(sendButton(async () => [blob]));
   row.append(Object.assign(document.createElement('a'), { className: 'act', textContent: 'Download', href: url(blob), download: name }));
   li.append(row); $('out').append(li);
 }
