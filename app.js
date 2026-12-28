@@ -173,6 +173,8 @@ $('stage').addEventListener('pointerdown', e => {
   dragged = [...stuck].reverse().find(t => Math.abs(t.x - p.x) < 0.12 && Math.abs(t.y - p.y) < 0.12 * p.ratio) || null;
   if (dragged) { e.preventDefault(); $('stage').setPointerCapture(e.pointerId); }
 });
+// A swipe over the picture scrolls the page. Only a finger that started on a sticker drags instead.
+$('stage').addEventListener('touchmove', e => { if (dragged) e.preventDefault(); }, { passive: false });
 $('stage').addEventListener('pointermove', e => {
   if (!dragged) return;
   stale(); const p = at(e); dragged.x = Math.min(1, Math.max(0, p.x)); dragged.y = Math.min(1, Math.max(0, p.y)); show();

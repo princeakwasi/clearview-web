@@ -16,7 +16,7 @@ ul{list-style:none;padding:0}li{background:var(--card);border-radius:12px;paddin
 #options select,#options input,#video-tools select,#video-tools input{flex:1;min-width:0;font:inherit;padding:6px}
 #video-tools output{min-width:4ch;text-align:right}
 
-#frame-box{position:relative;margin:0 auto;touch-action:none}
+#frame-box{position:relative;margin:0 auto}
 #frame-box>*{position:absolute;inset:0;width:100%;height:100%;max-height:none;margin:0;object-fit:contain;background:#000}
 #frame-box>.over{background:none;pointer-events:none}
 .stickers{display:flex;flex-wrap:wrap;gap:4px}
