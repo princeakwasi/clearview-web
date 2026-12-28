@@ -264,6 +264,9 @@ async function send(blob) {
   } catch { say("Couldn't reach your ClearView server. Is the computer on?"); return false; }
 }
 if (!native) {
+  // The web page may only run its own code. (The phone apps load from inside the app.)
+  document.head.prepend(Object.assign(document.createElement('meta'), { httpEquiv: 'Content-Security-Policy',
+    content: "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' blob: https: http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'" }));
   addEventListener('hashchange', () => { setup(); location.reload(); });
   setup();
   if (sender()) document.querySelector('.sub').textContent = 'Prepare photos and videos so WhatsApp spoils them less. They stay on your phone unless you tap Send to my WhatsApp.';
