@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const MAX_W = 1080, MAX_H = 1920, CLIP = 60;
 // WhatsApp has been measured leaving light video untouched (about 830 kb/s) and re-encoding heavier video hard.
-const VIDEO_BITS = 700e3, LIGHT_TOTAL = 900e3, STILL_BITS = 400e3, STILL_SECONDS = 5;   // CLIP: browser version only          // status frame and clip length (seconds)
+const VIDEO_BITS = 450e3, LIGHT_TOTAL = 900e3, TARGET_TOTAL = 650e3, STILL_BITS = 400e3, STILL_SECONDS = 5;   // CLIP: browser version only          // status frame and clip length (seconds)
 let file = null, bitmap = null, video = null, urls = [], busy = false, nativeVideo = null;
 let slides = null, stuck = [];          // slideshow photos; stickers as {e, x, y} with x, y from 0 to 1
 const native = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
@@ -378,7 +378,7 @@ async function videoClips() {
       Math.min(video.videoWidth, video.videoHeight) <= 1081 && Math.max(video.videoWidth, video.videoHeight) <= 1921 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
     result(file, 'status-whole.mp4', 'your original in one piece, if your Status takes 90 seconds; otherwise use the clips below'), offeredWhole = true;
   // Never ask for more bits than the original has.
-  let bits = Math.min(VIDEO_BITS, Math.max(25e4, file.size * 8 / total - 128e3));
+  let bits = Math.min(VIDEO_BITS, Math.max(2e5, file.size * 8 / total - 128e3));
   const c = canvasOf(w, h), g = c.getContext('2d');
   if (!audio) {                                        // must be created from a tap (iOS)
     const ctx = new AudioContext(); audio = { ctx };
@@ -392,7 +392,7 @@ async function videoClips() {
   video.controls = false;
   // A clip may never be heavier than the same stretch of the original, nor heavier than WhatsApp leaves alone.
   // Browsers don't all obey the rate they are asked for, so each clip is measured and redone lower.
-  const ceiling = Math.min(LIGHT_TOTAL, file.size * 8 / total), made = [];
+  const ceiling = Math.min(TARGET_TOTAL, file.size * 8 / total), made = [];
   let failed = false;
   for (let n = 0; n < count && !failed; n++) {
     for (let attempt = 0; ; attempt++) {
