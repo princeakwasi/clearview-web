@@ -362,11 +362,87 @@ const mp4Type = () => ['video/mp4;codecs=avc1.64002A,mp4a.40.2', 'video/mp4;code
   .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
 
 let audio = null;
+
+// Preferred way to write a clip: the browser's own H.264 encoder, which keeps to the bitrate it is given
+// (MediaRecorder, the fallback below, may ignore it). Sound is copied through the AAC encoder when there is one.
+const AUDIO_BITS = 96e3;
+const audioCodecs = () => window.__cvAudioCodecs || [['mp4a.40.2', 'aac']];   // [encoder name, MP4 muxer name]; the override is for tests
+async function codecPlan(w, h, bits) {
+  if (!window.VideoEncoder || !window.AudioEncoder || !window.VideoFrame || !window.Mp4Muxer) return null;
+  for (const codec of ['avc1.640028', 'avc1.4d0028', 'avc1.42001f']) {
+    try {
+      const ok = await VideoEncoder.isConfigSupported({ codec, width: w, height: h, bitrate: bits, framerate: 30, bitrateMode: 'constant', avc: { format: 'avc' } });
+      if (ok.supported) return { codec };
+    } catch (e) { /* try the next profile */ }
+  }
+  return null;
+}
+async function soundPlan(buffer) {
+  if (!buffer) return { none: true };
+  const ch = Math.min(2, buffer.numberOfChannels), rate = buffer.sampleRate;
+  for (const [codec, mux] of audioCodecs()) {
+    try {
+      const ok = await AudioEncoder.isConfigSupported({ codec, sampleRate: rate, numberOfChannels: ch, bitrate: AUDIO_BITS });
+      if (ok.supported) return { codec, mux, ch, rate };
+    } catch (e) { /* try the next one */ }
+  }
+  return null;
+}
+const settle = async (enc, limit) => { while (enc.encodeQueueSize > limit) await new Promise(ok => setTimeout(ok, 4)); };
+
+async function clipWithCodecs(n, end, w, h, c, g, bits, plan, sound, pcm, say2) {
+  const t0 = n * CLIP, target = new Mp4Muxer.ArrayBufferTarget();
+  const muxer = new Mp4Muxer.Muxer({
+    target, fastStart: 'in-memory', firstTimestampBehavior: 'offset',
+    video: { codec: 'avc', width: w, height: h },
+    ...(sound.none ? {} : { audio: { codec: sound.mux, numberOfChannels: sound.ch, sampleRate: sound.rate } }),
+  });
+  let failure = null;
+  const venc = new VideoEncoder({ output: (chunk, meta) => muxer.addVideoChunk(chunk, meta), error: e => { failure = e; } });
+  venc.configure({ codec: plan.codec, width: w, height: h, bitrate: Math.round(bits), bitrateMode: 'constant', framerate: 30, latencyMode: 'quality', avc: { format: 'avc' } });
+  await new Promise(ok => { video.onseeked = ok; video.currentTime = t0 + 0.001; });
+  g.drawImage(video, 0, 0, w, h);
+  await video.play();
+  let lastSlot = -1, frames = 0;
+  while (!failure) {
+    await new Promise(requestAnimationFrame);
+    g.drawImage(video, 0, 0, w, h);
+    const slot = Math.round((video.currentTime - t0) * 30);   // an even 30 frames a second, as the encoder was told
+    if (slot > lastSlot) {
+      await settle(venc, 6);
+      const frame = new VideoFrame(c, { timestamp: Math.round(slot * 1e6 / 30), duration: Math.round(1e6 / 30) });
+      venc.encode(frame, { keyFrame: frames % 60 === 0 }); frame.close();
+      lastSlot = slot; frames++;
+      say2();
+    }
+    if (video.currentTime >= end || video.ended) break;
+  }
+  video.pause();
+  if (failure) { try { venc.close(); } catch (e) {} throw failure; }
+  await venc.flush(); venc.close();
+  if (!sound.none) {
+    const aenc = new AudioEncoder({ output: (chunk, meta) => muxer.addAudioChunk(chunk, meta), error: e => { failure = e; } });
+    aenc.configure({ codec: sound.codec, sampleRate: sound.rate, numberOfChannels: sound.ch, bitrate: AUDIO_BITS });
+    const from = Math.floor(t0 * sound.rate), to = Math.min(pcm.length, Math.floor(end * sound.rate));
+    for (let i = from; i < to && !failure; i += 4096) {
+      const len = Math.min(4096, to - i), data = new Float32Array(len * sound.ch);
+      for (let k = 0; k < sound.ch; k++) data.set(pcm.getChannelData(k).subarray(i, i + len), k * len);
+      const piece = new AudioData({ format: 'f32-planar', sampleRate: sound.rate, numberOfFrames: len, numberOfChannels: sound.ch, timestamp: Math.round((i - from) / sound.rate * 1e6), data });
+      await settle(aenc, 20);
+      aenc.encode(piece); piece.close();
+    }
+    if (failure) { try { aenc.close(); } catch (e) {} throw failure; }
+    await aenc.flush(); aenc.close();
+  }
+  if (failure) throw failure;
+  muxer.finalize();
+  return new Blob([target.buffer], { type: 'video/mp4' });
+}
+
 async function videoClips() {
-  const type = mp4Type();
-  if (!type) throw new Error("This browser can't write MP4 video. Update Chrome or Safari and try again.");
   if (!isFinite(video.duration)) throw new Error("This video's length can't be read.");
-  const [w, h] = fit(video.videoWidth, video.videoHeight, 720, 1280);   // keeps a clip near 15 MB
+  const [fw, fh] = fit(video.videoWidth, video.videoHeight, 720, 1280);   // keeps a clip near 15 MB
+  const w = fw & ~1, h = fh & ~1;                                          // H.264 needs even sizes
   const total = video.duration;
   // A small MP4 that needs no edit goes out untouched: re-encoding could only make it bigger.
   if (file.type === 'video/mp4' && total <= CLIP && file.size * 8 / total <= LIGHT_TOTAL &&
@@ -380,41 +456,65 @@ async function videoClips() {
   // Never ask for more bits than the original has.
   let bits = Math.min(VIDEO_BITS, Math.max(2e5, file.size * 8 / total - 128e3));
   const c = canvasOf(w, h), g = c.getContext('2d');
-  if (!audio) {                                        // must be created from a tap (iOS)
-    const ctx = new AudioContext(); audio = { ctx };
-  }
+  if (!audio) audio = { ctx: new AudioContext() };      // must be created from a tap (iOS)
   await audio.ctx.resume();
-  const dest = audio.ctx.createMediaStreamDestination();
-  const source = audio.ctx.createMediaElementSource(video);
-  source.connect(dest);
-  const stream = new MediaStream([...c.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+
+  // Route 1: the browser's own encoder.  Route 2: MediaRecorder.  Route 3: hand the original back.
+  let plan = await codecPlan(w, h, bits), pcm = null, sound = { none: true };
+  if (plan) {
+    if (file.size <= 300e6) { try { pcm = await audio.ctx.decodeAudioData(await file.arrayBuffer()); } catch (e) { pcm = null; } }
+    sound = await soundPlan(pcm);
+    if (!sound) plan = null;                             // sound can't be written here: use the other route
+  }
+  const type = mp4Type();
+  if (!plan && !type) throw new Error("This browser can't write MP4 video. Update Chrome or Safari and try again.");
+  let stream = null;
+  const recorderStream = () => {
+    if (stream) return stream;
+    audio.sources = audio.sources || new WeakMap();
+    if (!audio.sources.has(video)) audio.sources.set(video, audio.ctx.createMediaElementSource(video));
+    const dest = audio.ctx.createMediaStreamDestination();
+    audio.sources.get(video).connect(dest);
+    return stream = new MediaStream([...c.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+  };
   const count = Math.ceil((total - 0.2) / CLIP) || 1;
   video.controls = false;
+  if (plan) video.muted = true;                          // the sound is copied from the file, not from playback
   // A clip may never be heavier than the same stretch of the original, nor heavier than WhatsApp leaves alone.
-  // Browsers don't all obey the rate they are asked for, so each clip is measured and redone lower.
+  // Each clip is measured and, if the browser overshot, redone lower.
   const ceiling = Math.min(TARGET_TOTAL, file.size * 8 / total), made = [];
-  let failed = false;
+  let failed = false, silent = plan && sound.none;
   for (let n = 0; n < count && !failed; n++) {
     for (let attempt = 0; ; attempt++) {
-      await new Promise(ok => { video.onseeked = ok; video.currentTime = n * CLIP + 0.001; });
-      const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: bits, audioBitsPerSecond: 128e3 });
-      const chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
-      const stopped = new Promise(ok => { rec.onstop = ok; });
       const end = Math.min(total, (n + 1) * CLIP);
-      g.drawImage(video, 0, 0, w, h); rec.start(1000); await video.play();
-      await new Promise(ok => (function frame() {
-        g.drawImage(video, 0, 0, w, h);
-        say(`Preparing clip ${n + 1} of ${count}: ${Math.floor(video.currentTime)}s of ${Math.ceil(total)}s${attempt ? ' (making it lighter)' : ''}. Keep this screen open.`);
-        if (video.currentTime >= end || video.ended) return ok();
-        requestAnimationFrame(frame);
-      })());
-      video.pause(); rec.stop(); await stopped;
-      const blob = new Blob(chunks, { type: 'video/mp4' }), rate = blob.size * 8 / Math.max(1, end - n * CLIP);
-      if (rate <= ceiling * 1.05) { made.push([blob, `status-${n + 1}.mp4`, `clip ${n + 1} of ${count}`]); break; }
+      const progress = () => say(`Preparing clip ${n + 1} of ${count}: ${Math.floor(video.currentTime)}s of ${Math.ceil(total)}s${attempt ? ' (making it lighter)' : ''}. Keep this screen open.`);
+      let blob = null;
+      if (plan) {
+        try { blob = await clipWithCodecs(n, end, w, h, c, g, bits, plan, sound, pcm, progress); }
+        catch (e) { console.warn('encoder route failed, using MediaRecorder', e); video.pause(); plan = null; video.muted = false; if (!type) { failed = true; break; } }
+      }
+      if (!blob) {
+        await new Promise(ok => { video.onseeked = ok; video.currentTime = n * CLIP + 0.001; });
+        const rec = new MediaRecorder(recorderStream(), { mimeType: type, videoBitsPerSecond: bits, audioBitsPerSecond: 128e3 });
+        const chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+        const stopped = new Promise(ok => { rec.onstop = ok; });
+        g.drawImage(video, 0, 0, w, h); rec.start(1000); await video.play();
+        await new Promise(ok => (function frame() {
+          g.drawImage(video, 0, 0, w, h); progress();
+          if (video.currentTime >= end || video.ended) return ok();
+          requestAnimationFrame(frame);
+        })());
+        video.pause(); rec.stop(); await stopped;
+        blob = new Blob(chunks, { type: 'video/mp4' });
+      }
+      const rate = blob.size * 8 / Math.max(1, end - n * CLIP);
+      console.info('clip', n + 1, 'try', attempt + 1, plan ? 'encoder' : 'recorder', 'asked', Math.round(bits / 1000), 'got', Math.round(rate / 1000), 'limit', Math.round(ceiling / 1000), 'kb/s');
+      if (rate <= ceiling * 1.05) { made.push([blob, `status-${n + 1}.mp4`, `clip ${n + 1} of ${count}${silent ? ', no sound' : ''}`]); break; }
       if (attempt === 3 || bits <= 15e4) { failed = true; break; }
       bits = Math.max(15e4, bits * ceiling / rate * 0.85);       // aim lower than needed: encoders overshoot
     }
   }
+  video.muted = false;
   if (!failed) return made.forEach(m => result(...m));
   // This browser can't make it lighter than the original: hand the original back rather than something bigger.
   if (!offeredWhole) result(file, `status-original${/\.[a-z0-9]+$/i.exec(file.name)?.[0] || '.mp4'}`,
