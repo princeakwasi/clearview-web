@@ -372,10 +372,11 @@ async function videoClips() {
   if (file.type === 'video/mp4' && total <= CLIP && file.size * 8 / total <= LIGHT_TOTAL &&
       Math.min(video.videoWidth, video.videoHeight) <= 1081 && Math.max(video.videoWidth, video.videoHeight) <= 1921 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
     return result(file, 'status-1.mp4', 'already small, unchanged');
+  let offeredWhole = false;
   // A light video just over the clip length: offer it whole as well, since re-recording can make it bigger.
   if (file.type === 'video/mp4' && total > CLIP && total <= 90 && file.size * 8 / total <= LIGHT_TOTAL &&
       Math.min(video.videoWidth, video.videoHeight) <= 1081 && Math.max(video.videoWidth, video.videoHeight) <= 1921 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
-    result(file, 'status-whole.mp4', 'your original in one piece, if your Status takes 90 seconds; otherwise use the clips below');
+    result(file, 'status-whole.mp4', 'your original in one piece, if your Status takes 90 seconds; otherwise use the clips below'), offeredWhole = true;
   // Never ask for more bits than the original has.
   let bits = Math.min(VIDEO_BITS, Math.max(25e4, file.size * 8 / total - 128e3));
   const c = canvasOf(w, h), g = c.getContext('2d');
@@ -388,28 +389,36 @@ async function videoClips() {
   source.connect(dest);
   const stream = new MediaStream([...c.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
   const count = Math.ceil((total - 0.2) / CLIP) || 1;
-  let again = false;
   video.controls = false;
-  for (let n = 0; n < count; n++) {
-    await new Promise(ok => { video.onseeked = ok; video.currentTime = n * CLIP + 0.001; });
-    const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: bits, audioBitsPerSecond: 128e3 });
-    const chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
-    const stopped = new Promise(ok => { rec.onstop = ok; });
-    const end = Math.min(total, (n + 1) * CLIP);
-    g.drawImage(video, 0, 0, w, h); rec.start(1000); await video.play();
-    await new Promise(ok => (function frame() {
-      g.drawImage(video, 0, 0, w, h);
-      say(`Preparing clip ${n + 1} of ${count}: ${Math.floor(video.currentTime)}s of ${Math.ceil(total)}s. Keep this screen open.`);
-      if (video.currentTime >= end || video.ended) return ok();
-      requestAnimationFrame(frame);
-    })());
-    video.pause(); rec.stop(); await stopped;
-    const blob = new Blob(chunks, { type: 'video/mp4' }), rate = blob.size * 8 / Math.max(1, end - n * CLIP);
-    // Some phones overshoot the rate they are asked for: record that clip once more, lower.
-    if (rate > LIGHT_TOTAL && !again) { again = true; bits = Math.max(2e5, bits * VIDEO_BITS / rate); n--; continue; }
-    again = false;
-    result(blob, `status-${n + 1}.mp4`, `clip ${n + 1} of ${count}${rate > LIGHT_TOTAL ? ' · WhatsApp may still compress this one' : ''}`);
+  // A clip may never be heavier than the same stretch of the original, nor heavier than WhatsApp leaves alone.
+  // Browsers don't all obey the rate they are asked for, so each clip is measured and redone lower.
+  const ceiling = Math.min(LIGHT_TOTAL, file.size * 8 / total), made = [];
+  let failed = false;
+  for (let n = 0; n < count && !failed; n++) {
+    for (let attempt = 0; ; attempt++) {
+      await new Promise(ok => { video.onseeked = ok; video.currentTime = n * CLIP + 0.001; });
+      const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: bits, audioBitsPerSecond: 128e3 });
+      const chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+      const stopped = new Promise(ok => { rec.onstop = ok; });
+      const end = Math.min(total, (n + 1) * CLIP);
+      g.drawImage(video, 0, 0, w, h); rec.start(1000); await video.play();
+      await new Promise(ok => (function frame() {
+        g.drawImage(video, 0, 0, w, h);
+        say(`Preparing clip ${n + 1} of ${count}: ${Math.floor(video.currentTime)}s of ${Math.ceil(total)}s${attempt ? ' (making it lighter)' : ''}. Keep this screen open.`);
+        if (video.currentTime >= end || video.ended) return ok();
+        requestAnimationFrame(frame);
+      })());
+      video.pause(); rec.stop(); await stopped;
+      const blob = new Blob(chunks, { type: 'video/mp4' }), rate = blob.size * 8 / Math.max(1, end - n * CLIP);
+      if (rate <= ceiling * 1.05) { made.push([blob, `status-${n + 1}.mp4`, `clip ${n + 1} of ${count}`]); break; }
+      if (attempt === 3 || bits <= 15e4) { failed = true; break; }
+      bits = Math.max(15e4, bits * ceiling / rate * 0.85);       // aim lower than needed: encoders overshoot
+    }
   }
+  if (!failed) return made.forEach(m => result(...m));
+  // This browser can't make it lighter than the original: hand the original back rather than something bigger.
+  if (!offeredWhole) result(file, `status-original${/\.[a-z0-9]+$/i.exec(file.name)?.[0] || '.mp4'}`,
+    "your original. This browser can't make it any lighter. Try the phone app, or send it from your own chat as a file");
 }
 
 // A photo posted as a photo gets shrunk by WhatsApp; the same photo as a light, still video is left alone.
