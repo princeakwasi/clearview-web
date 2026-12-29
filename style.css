@@ -30,3 +30,5 @@ summary { padding: 14px 0; cursor: pointer; font-weight: 600; }
 
 #login label{display:block;margin:12px 0}#login input,#login select{display:block;width:100%;margin-top:6px;padding:14px;border-radius:12px;border:1px solid var(--mute);background:var(--card);color:var(--ink);font:inherit}
 #login .act{margin-top:12px}#account{margin-top:24px}
+
+#prog{margin:14px 0}#prog .pt{display:flex;justify-content:space-between;font-weight:600}#prog .bar{height:10px;border-radius:5px;background:rgba(127,127,127,.25);margin:8px 0;overflow:hidden}#prog .bar i{display:block;height:100%;width:0;background:var(--go);transition:width .4s linear}#prog-s{font-size:14px;margin:0}

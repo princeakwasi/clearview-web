@@ -11,6 +11,21 @@ const android = native && window.Capacitor.getPlatform() === 'android';
 
 const fit = (w, h, mw, mh) => { const s = Math.min(1, mw / w, mh / h); return [Math.round(w * s / 2) * 2, Math.round(h * s / 2) * 2]; };
 const say = t => { $('msg').textContent = t; };
+// Progress bar with time left, and a screen wake lock so the phone doesn't sleep mid-conversion.
+let progAt = 0, progMax = 0, lock = null, locking = false;
+const wake = async () => { try { if (locking && !lock && navigator.wakeLock) { lock = await navigator.wakeLock.request('screen'); lock.addEventListener('release', () => { lock = null; }); } } catch (e) { lock = null; } };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') wake(); });
+const progStart = () => { progAt = performance.now(); progMax = 0; locking = true; wake(); $('prog-b').style.width = '0%'; $('prog-p').textContent = ''; };
+const progEnd = () => { locking = false; $('prog').hidden = true; try { if (lock) lock.release(); } catch (e) {} lock = null; };
+const span = s => s < 90 ? `${Math.max(5, Math.round(s / 5) * 5)} seconds` : `${Math.round(s / 60)} minutes`;
+function tick(label, frac) {
+  if ($('prog').hidden) { $('prog').hidden = false; say(''); }
+  progMax = Math.max(progMax, Math.min(1, frac));                  // never goes backwards, even when a clip is redone
+  const used = (performance.now() - progAt) / 1000;
+  $('prog-l').textContent = label; $('prog-p').textContent = Math.floor(progMax * 100) + '%'; $('prog-b').style.width = progMax * 100 + '%';
+  const keep = navigator.wakeLock ? 'Keep this screen open: it will stay awake.' : 'Keep this screen open.';
+  $('prog-s').textContent = progMax > 0.03 && used > 4 ? `About ${span(used * (1 - progMax) / progMax)} left. ${keep}` : keep;
+}
 // Any change to the edit controls makes earlier results out of date.
 const stale = () => { if (!busy && $('out').firstChild) { $('out').textContent = ''; say('Changed. Tap Prepare for Status again.'); } };
 const canvasOf = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
@@ -487,7 +502,7 @@ async function videoClips() {
   for (let n = 0; n < count && !failed; n++) {
     for (let attempt = 0; ; attempt++) {
       const end = Math.min(total, (n + 1) * CLIP);
-      const progress = () => say(`Preparing clip ${n + 1} of ${count}: ${Math.floor(video.currentTime)}s of ${Math.ceil(total)}s${attempt ? ' (making it lighter)' : ''}. Keep this screen open.`);
+      const progress = () => tick(`Preparing clip ${n + 1} of ${count}${attempt ? ' (making it lighter)' : ''}`, video.currentTime / total);
       let blob = null;
       if (plan) {
         try { blob = await clipWithCodecs(n, end, w, h, c, g, bits, plan, sound, pcm, progress); }
@@ -619,7 +634,7 @@ if (native) {
     base = Object.assign(document.createElement('img'), { src: url(chosen[0]), alt: '' }); show();
     say(`${chosen.length} photos, 3 seconds each.`);
   };
-  plugin('ClearVideo').addListener('progress', p => say(`Preparing clip ${p.clip} of ${p.count}${p.percent ? ': ' + p.percent + '%' : ''}. Keep ClearView open.`));
+  plugin('ClearVideo').addListener('progress', p => tick(`Preparing clip ${p.clip} of ${p.count}`, (p.clip - 1 + (p.percent || 0) / 100) / p.count));
 }
 
 $('original').onclick = async () => {
@@ -637,7 +652,7 @@ $('original').onclick = async () => {
 
 $('make').onclick = async () => {
   if (busy) return;
-  busy = true; $('make').disabled = $('file').disabled = true; $('pick-photo').disabled = $('pick-video').disabled = $('pick-slides').disabled = true; $('out').textContent = ''; say('Working…');
+  busy = true; $('make').disabled = $('file').disabled = true; $('pick-photo').disabled = $('pick-video').disabled = $('pick-slides').disabled = true; $('out').textContent = ''; say('Working…'); progStart();
   try {
     if (nativeVideo) await nativeClips();
     else if (slides) await slideshow();
@@ -664,9 +679,10 @@ $('make').onclick = async () => {
         await stillVideo(c);
       }
     }
+    progEnd();
     say('Ready. For the best quality, send it to your own WhatsApp chat with HD on, then forward it to "My status".');
-  } catch (e) { say(e.message || 'Something went wrong. Try again.'); }
-  busy = false; $('make').disabled = $('file').disabled = false; $('pick-photo').disabled = $('pick-video').disabled = $('pick-slides').disabled = false;
+  } catch (e) { progEnd(); say(e.message || 'Something went wrong. Try again.'); }
+  progEnd(); busy = false; $('make').disabled = $('file').disabled = false; $('pick-photo').disabled = $('pick-video').disabled = $('pick-slides').disabled = false;
   if (video && !nativeVideo) { video.controls = true; file && reloadVideo(); }
 };
 // An audio source can be attached to a video element only once.
