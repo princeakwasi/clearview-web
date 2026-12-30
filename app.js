@@ -257,7 +257,7 @@ function setup() {
 const tell = text => { $('login-msg').textContent = text; };
 function showLogin(show) {
   $('login').hidden = !show; $('app').hidden = show;
-  if (show) { $('skip').hidden = !!serverUrl(); $('number-form').hidden = false; $('code-form').hidden = true; tell(''); }
+  if (show) { $('skip').hidden = false; $('number-form').hidden = false; $('code-form').hidden = true; tell(''); }
   else $('account').textContent = sender() ? `Log out (+${sender().number})` : 'Sign in';
 }
 // The country is picked from the phone's time zone (then its language), and can be changed.
@@ -316,7 +316,7 @@ $('code-form').onsubmit = async e => {
     showLogin(false);
   } catch { tell("Couldn't reach your ClearView server. Is the computer on?"); }
 };
-$('skip').onclick = () => { sessionStorage.setItem('clearview-skip', '1'); showLogin(false); };
+$('skip').onclick = () => { try { localStorage.setItem('clearview-skip', '1'); } catch {} showLogin(false); };
 $('account').onclick = () => {
   const s = sender();
   if (s) {
@@ -692,4 +692,4 @@ function reloadVideo() {
 
 
 // Sign-in comes first. Until there is a server to sign in to, it can be skipped, so nobody is locked out.
-showLogin(!sender() && (!!serverUrl() || !sessionStorage.getItem('clearview-skip')));
+showLogin(!sender() && !localStorage.getItem('clearview-skip'));
