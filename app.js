@@ -235,7 +235,7 @@ function nativeResult(paths, label) {
 }
 
 // Sending goes through your own ClearView server. She signs in once with a code sent to her WhatsApp.
-const SERVER = '';    // fill in once the server has its public address
+const SERVER = 'https://akwasis-macbook-pro.tail851194.ts.net';
 const read = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
 const sender = () => read('clearview-send');                    // { server, key, number } once signed in
 const serverUrl = () => read('clearview-server') || SERVER;
