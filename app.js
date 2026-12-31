@@ -10,9 +10,13 @@ const plugin = name => window.Capacitor.Plugins[name];
 const android = native && window.Capacitor.getPlatform() === 'android';
 
 const fit = (w, h, mw, mh) => { const s = Math.min(1, mw / w, mh / h); return [Math.round(w * s / 2) * 2, Math.round(h * s / 2) * 2]; };
+// Videos keep up to 720 lines whichever way they are held, the same as the phone apps.
+const fitVideo = (w, h) => w > h ? fit(w, h, 1280, 720) : fit(w, h, 720, 1280);
+// Some phones hand over files without a type, so the name decides then.
+const isVideo = f => f.type ? f.type.startsWith('video/') : /\.(mp4|mov|m4v|3gp|webm|mkv)$/i.test(f.name);
 const say = t => { $('msg').textContent = t; };
 // Progress bar with time left, and a screen wake lock so the phone doesn't sleep mid-conversion.
-let progAt = 0, progMax = 0, lock = null, locking = false;
+let heavyNote = '', progAt = 0, progMax = 0, lock = null, locking = false;
 const wake = async () => { try { if (locking && !lock && navigator.wakeLock) { lock = await navigator.wakeLock.request('screen'); lock.addEventListener('release', () => { lock = null; }); } } catch (e) { lock = null; } };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') wake(); });
 const progStart = () => { progAt = performance.now(); progMax = 0; locking = true; wake(); $('prog-b').style.width = '0%'; $('prog-p').textContent = ''; };
@@ -38,11 +42,12 @@ function reset() {
   $('from-at').textContent = '0s'; $('to-at').textContent = 'end';
 }
 
+$('file').addEventListener('click', e => { e.target.value = ''; });      // so the same file can be chosen again
 $('file').addEventListener('change', async e => {
   if (busy || !e.target.files[0]) return;
   reset(); file = e.target.files[0]; $('work').hidden = false; $('make').disabled = true;
   try {
-    if (file.type.startsWith('video/')) {
+    if (isVideo(file)) {
       $('photo-tools').hidden = $('options').hidden = $('more').hidden = true;
       video = Object.assign(document.createElement('video'), { controls: true, playsInline: true, preload: 'auto' });
       video.src = url(file); base = null; $('stage').append(video);
@@ -150,7 +155,7 @@ function overlay(w, h) {
 function outputSize() {
   if (bitmap) { const [w, h] = fit(bitmap.width, bitmap.height, MAX_W, MAX_H); return $('frame').value === 'original' ? [w, h] : [MAX_W, MAX_H]; }
   if (slides || $('frame').value !== 'original') return [720, 1280];
-  return video && video.videoWidth ? fit(video.videoWidth, video.videoHeight, 720, 1280) : [720, 1280];
+  return video && video.videoWidth ? fitVideo(video.videoWidth, video.videoHeight) : [720, 1280];
 }
 
 let base = null;    // what is under the text: a canvas, a video or a slide
@@ -286,7 +291,12 @@ $('country').value = homeCountry();
 function digits(text) {
   let n = String(text).replace(/[\s()\-./]/g, '');
   if (/^(\+|00)/.test(n)) n = n.replace(/^(\+|00)/, '');
-  else if (n) n = CODES[$('country').value] + ($('country').value === 'IT' ? n : n.replace(/^0/, ''));
+  else if (n) {
+    const c = $('country').value, code = CODES[c];
+    // The code typed without its plus, as WhatsApp shows it. Local numbers are shorter than that.
+    if (!(n.startsWith(code) && n.length >= code.length + (c === 'BR' ? 10 : 9)))
+      n = code + (['IT', 'CI', 'BJ'].includes(c) ? n : n.replace(/^0/, ''));     // these keep their first 0
+  }
   return /^[1-9]\d{7,14}$/.test(n) ? n : '';
 }
 async function ask(path, body) {
@@ -329,19 +339,22 @@ $('account').onclick = () => {
 // The button under every result. The first tap asks for the setup link if this phone has none.
 function sendButton(blobs) {
   const b = Object.assign(document.createElement('button'), { type: 'button', className: 'act', textContent: 'Send to my WhatsApp' });
+  let done = 0;
   b.onclick = async () => {
     if (!sender()) return showLogin(true);          // come back and tap Send again
     b.disabled = true; say('Sending…');
     try {
-      let sent = true;
-      for (const blob of await blobs()) if (!(sent = await send(blob))) break;
-      b.disabled = sent;
+      const all = await blobs();
+      while (done < all.length && await send(all[done])) done++;     // a second tap carries on where it stopped
+      b.disabled = done === all.length;
     } catch { say('That file could not be read. Prepare it again.'); b.disabled = false; }
   };
   return b;
 }
 async function send(blob) {
   const { server, key } = sender();
+  const most = blob.type.startsWith('video/') ? 16 : 5;                       // WhatsApp's own limits, in MB
+  if (blob.size > most * 1048576) { say(`WhatsApp takes at most ${most} MB here, and this is ${(blob.size / 1048576).toFixed(0)} MB. Use Share or Download instead.`); return false; }
   try {
     const res = await fetch(`${server}/send`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': blob.type.split(';')[0] }, body: blob });
     say((await res.json()).message);
@@ -403,7 +416,18 @@ async function soundPlan(buffer) {
   }
   return null;
 }
-const settle = async (enc, limit) => { while (enc.encodeQueueSize > limit) await new Promise(ok => setTimeout(ok, 4)); };
+const settle = async (enc, limit) => { while (enc.state === 'configured' && enc.encodeQueueSize > limit) await new Promise(ok => setTimeout(ok, 4)); };
+
+// Switching apps, a call or the screen lock pauses the video a clip is made from. Carry on when she is back.
+let nudging = false;
+function keepPlaying() {
+  if (!video.paused || video.ended || nudging || document.visibilityState !== 'visible') return;
+  nudging = true;
+  video.play().catch(() => {
+    $('prog-s').textContent = 'Paused. Tap the screen to carry on.';
+    return new Promise(ok => addEventListener('pointerdown', () => video.play().then(ok, ok), { once: true }));
+  }).finally(() => { nudging = false; });
+}
 
 async function clipWithCodecs(n, end, w, h, c, g, bits, plan, sound, pcm, say2) {
   const t0 = n * CLIP, target = new Mp4Muxer.ArrayBufferTarget();
@@ -421,6 +445,7 @@ async function clipWithCodecs(n, end, w, h, c, g, bits, plan, sound, pcm, say2) 
   let lastSlot = -1, frames = 0;
   while (!failure) {
     await new Promise(requestAnimationFrame);
+    keepPlaying();
     g.drawImage(video, 0, 0, w, h);
     const slot = Math.round((video.currentTime - t0) * 30);   // an even 30 frames a second, as the encoder was told
     if (slot > lastSlot) {
@@ -454,18 +479,26 @@ async function clipWithCodecs(n, end, w, h, c, g, bits, plan, sound, pcm, say2) 
   return new Blob([target.buffer], { type: 'video/mp4' });
 }
 
+// What an MP4 or MOV says it holds, from its index at the start or the end of the file.
+async function holds(...names) {
+  const part = 4 << 20, dec = new TextDecoder('latin1');
+  const text = dec.decode(await file.slice(0, part).arrayBuffer()) + dec.decode(await file.slice(Math.max(part, file.size - 2 * part)).arrayBuffer());
+  return names.some(n => text.includes(n));
+}
+
 async function videoClips() {
   if (!isFinite(video.duration)) throw new Error("This video's length can't be read.");
-  const [fw, fh] = fit(video.videoWidth, video.videoHeight, 720, 1280);   // keeps a clip near 15 MB
-  const w = fw & ~1, h = fh & ~1;                                          // H.264 needs even sizes
+  const [w, h] = fitVideo(video.videoWidth, video.videoHeight);
   const total = video.duration;
   // A small MP4 that needs no edit goes out untouched: re-encoding could only make it bigger.
-  if (file.type === 'video/mp4' && total <= CLIP && file.size * 8 / total <= LIGHT_TOTAL &&
+  // Not when it is HEVC, which WhatsApp always converts.
+  const plain = file.type === 'video/mp4' && !await holds('hvc1', 'hev1');
+  if (plain && total <= CLIP && file.size * 8 / total <= LIGHT_TOTAL &&
       Math.min(video.videoWidth, video.videoHeight) <= 1081 && Math.max(video.videoWidth, video.videoHeight) <= 1921 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
     return result(file, 'status-1.mp4', 'already small, unchanged');
   let offeredWhole = false;
   // A light video just over the clip length: offer it whole as well, since re-recording can make it bigger.
-  if (file.type === 'video/mp4' && total > CLIP && total <= 90 && file.size * 8 / total <= LIGHT_TOTAL &&
+  if (plain && total > CLIP && total <= 90 && file.size * 8 / total <= LIGHT_TOTAL &&
       Math.min(video.videoWidth, video.videoHeight) <= 1081 && Math.max(video.videoWidth, video.videoHeight) <= 1921 && $('frame').value === 'original' && !overlay(w, h) && !$('boost').checked)
     result(file, 'status-whole.mp4', 'your original in one piece, if your Status takes 90 seconds; otherwise use the clips below'), offeredWhole = true;
   // Never ask for more bits than the original has.
@@ -479,6 +512,7 @@ async function videoClips() {
   if (plan) {
     if (file.size <= 300e6) { try { pcm = await audio.ctx.decodeAudioData(await file.arrayBuffer()); } catch (e) { pcm = null; } }
     sound = await soundPlan(pcm);
+    if (sound && sound.none && await holds('soun')) sound = null;   // it has sound we could not read: recording it still can
     if (!sound) plan = null;                             // sound can't be written here: use the other route
   }
   const type = mp4Type();
@@ -517,6 +551,9 @@ async function videoClips() {
         await new Promise(ok => (function frame() {
           g.drawImage(video, 0, 0, w, h); progress();
           if (video.currentTime >= end || video.ended) return ok();
+          keepPlaying();
+          if (video.paused && rec.state === 'recording') rec.pause();
+          else if (!video.paused && rec.state === 'paused') rec.resume();
           requestAnimationFrame(frame);
         })());
         video.pause(); rec.stop(); await stopped;
@@ -536,8 +573,40 @@ async function videoClips() {
     "your original. This browser can't make it any lighter. Try the phone app, or send it from your own chat as a file");
 }
 
+// The same picture for five seconds, written directly instead of recorded, so it takes a moment and not five seconds.
+async function stillWithCodecs(canvas) {
+  if (!window.VideoEncoder || !window.VideoFrame || !window.Mp4Muxer) return null;
+  const width = canvas.width & ~1, height = canvas.height & ~1;
+  const setup = { width, height, bitrate: STILL_BITS, framerate: 30, avc: { format: 'avc' } };
+  let codec = null;
+  for (const c of ['avc1.640028', 'avc1.4d0028', 'avc1.420028']) {
+    try { if ((await VideoEncoder.isConfigSupported({ ...setup, codec: c })).supported) { codec = c; break; } } catch (e) { /* next profile */ }
+  }
+  if (!codec) return null;
+  const target = new Mp4Muxer.ArrayBufferTarget();
+  const muxer = new Mp4Muxer.Muxer({ target, fastStart: 'in-memory', video: { codec: 'avc', width, height } });
+  let failure = null;
+  const enc = new VideoEncoder({ output: (chunk, meta) => muxer.addVideoChunk(chunk, meta), error: e => { failure = e; } });
+  enc.configure({ ...setup, codec });
+  for (let n = 0; n < STILL_SECONDS * 30 && !failure; n++) {
+    await settle(enc, 6);
+    const frame = new VideoFrame(canvas, { timestamp: Math.round(n * 1e6 / 30), duration: Math.round(1e6 / 30) });
+    enc.encode(frame, { keyFrame: n % 60 === 0 }); frame.close();
+    tick('Making the sharp video version', n / (STILL_SECONDS * 30));
+  }
+  if (!failure) await enc.flush();
+  if (enc.state !== 'closed') enc.close();
+  if (failure) throw failure;
+  muxer.finalize();
+  return new Blob([target.buffer], { type: 'video/mp4' });
+}
+
 // A photo posted as a photo gets shrunk by WhatsApp; the same photo as a light, still video is left alone.
 async function stillVideo(canvas) {
+  try {
+    const blob = await stillWithCodecs(canvas);
+    if (blob) return result(blob, 'status-photo.mp4', 'video version, sharpest on Status');
+  } catch (e) { console.warn('encoder route failed, using MediaRecorder', e); }
   const type = mp4Type();
   if (!type) return;
   const c = canvasOf(canvas.width, canvas.height), g = c.getContext('2d');
@@ -556,6 +625,14 @@ async function stillVideo(canvas) {
   })());
   rec.stop(); await stopped; stream.getTracks().forEach(t => t.stop());
   result(new Blob(chunks, { type: 'video/mp4' }), 'status-photo.mp4', 'video version, sharpest on Status');
+}
+
+// Pictures and music made for earlier results; without this they pile up on the phone.
+async function clearCache() {
+  try {
+    const fs = plugin('Filesystem'), { files } = await fs.readdir({ path: '', directory: 'CACHE' });
+    for (const f of files) if (/^(status|music|original)-\d+\./.test(f.name)) await fs.deleteFile({ path: f.name, directory: 'CACHE' }).catch(() => {});
+  } catch (e) { /* nothing to clear */ }
 }
 
 const cacheJpeg = async canvas => {
@@ -589,6 +666,7 @@ async function slideshow() {
     const picture = await createImageBitmap(photo, { imageOrientation: 'from-image' });
     const [w, h] = fit(picture.width, picture.height, MAX_W, MAX_H);
     images.push(await cacheJpeg(framed(scaled(picture, w, h), $('frame').value === 'fill' ? 'fill' : 'fit')));
+    picture.close();                     // ten full-size photos at once can crash the app
   }
   await picturesToVideo(images, 3, `Slideshow of ${images.length}`);
 }
@@ -597,11 +675,12 @@ async function nativeClips() {
   say('Preparing your video. Keep ClearView open.');
   const start = +$('from').value, end = +$('to').value;
   if (+$('to').max && end - start < 1) throw new Error('Move Start and End further apart.');
-  const { files } = await plugin('ClearVideo').split({
+  const { files, note } = await plugin('ClearVideo').split({
     path: nativeVideo, seconds: +$('seconds').value, start, end, frame: $('frame').value,
     overlay: overlayData(), music: await cacheMusic(), sound: $('keep-sound').checked,
     boost: $('boost').checked
   });
+  heavyNote = note || '';
   if (files.length > 1) nativeResult(files.map(f => f.path), `All ${files.length} clips`);
   files.forEach((f, n) => nativeResult([f.path], `Clip ${n + 1} of ${files.length} · ${(f.size / 1048576).toFixed(1)} MB`));
 }
@@ -654,6 +733,7 @@ $('make').onclick = async () => {
   if (busy) return;
   busy = true; $('make').disabled = $('file').disabled = true; $('pick-photo').disabled = $('pick-video').disabled = $('pick-slides').disabled = true; $('out').textContent = ''; say('Working…'); progStart();
   try {
+    if (native) await clearCache();
     if (nativeVideo) await nativeClips();
     else if (slides) await slideshow();
     else if (video) await videoClips();
@@ -680,7 +760,7 @@ $('make').onclick = async () => {
       }
     }
     progEnd();
-    say('Ready. For the best quality, send it to your own WhatsApp chat with HD on, then forward it to "My status".');
+    say('Ready. For the best quality, send it to your own WhatsApp chat with HD on, then forward it to "My status".' + (heavyNote ? ' ' + heavyNote : '')); heavyNote = '';
   } catch (e) { progEnd(); say(e.message || 'Something went wrong. Try again.'); }
   progEnd(); busy = false; $('make').disabled = $('file').disabled = false; $('pick-photo').disabled = $('pick-video').disabled = $('pick-slides').disabled = false;
   if (video && !nativeVideo) { video.controls = true; file && reloadVideo(); }
